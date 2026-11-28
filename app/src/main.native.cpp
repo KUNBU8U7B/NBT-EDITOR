@@ -903,6 +903,10 @@ inline double glyphAdvanceDesign(int glyphIndex) {
            (16.0 * static_cast<double>(kFontDesignRatio));
 }
 
+// A '\r' has no glyph; without this check CRLF text measured and rendered a
+// stray '?' at the end of every wrapped line.
+inline bool isLineBreak(uint32_t cp) { return cp == '\n' || cp == '\r'; }
+
 inline int fontTextWidth(const std::string& s, int scale = 1) {
     double width = 0.0;
     size_t offset = 0;
@@ -910,7 +914,7 @@ inline int fontTextWidth(const std::string& s, int scale = 1) {
         size_t length = 1;
         const uint32_t codepoint = utf8DecodeAt(s, offset, &length);
         offset += length;
-        if (codepoint == '\n') continue;
+        if (isLineBreak(codepoint)) continue;
         int glyphIndex = glyphIndexForCodepoint(codepoint);
         if (glyphIndex < 0) glyphIndex = glyphIndexForCodepoint('?');
         width += glyphAdvanceDesign(glyphIndex);
@@ -1132,6 +1136,17 @@ inline std::vector<std::string> wrapText(const std::string& text, int maxWidth, 
     }
     return lines;
 }
+
+// Single source of truth for wrapped-text height. Every multiline component
+// must size itself from this helper; otherwise the rect clips the last line
+// even though wrapText() produced it.
+inline int wrappedLineCount(const std::string& text, int maxWidth, int scale = 1) {
+    return std::max(1, (int)wrapText(text, maxWidth, scale).size());
+}
+inline int wrappedTextHeight(const std::string& text, int maxWidth, int scale = 1) {
+    return wrappedLineCount(text, maxWidth, scale) * (kGlyphH + 3) * std::max(1, scale);
+}
+
 
 } // namespace gfx
 
@@ -1466,7 +1481,7 @@ struct Canvas {
             size_t length = 1;
             const uint32_t codepoint = utf8DecodeAt(s, offset, &length);
             offset += length;
-            if (codepoint == '\n') {
+            if (isLineBreak(codepoint)) {
                 penX = static_cast<double>(x * uiScale);
                 lineY += (kGlyphH + 3) * std::max(1, scale);
                 continue;
@@ -3284,9 +3299,10 @@ ui::Node buildHome(AppState& a) {
     int idx = 0;
     int dy = area.y - a.scrollY;
     if (a.worlds.empty()) {
-        rows.push_back(ui::text({area.x, dy + 10, area.w, 40},
-            "No worlds yet — import a .mcworld or create a flat world.", mutOf(a)));
-        dy += 54;
+        const std::string msg = "No worlds yet — import a .mcworld or create a flat world.";
+        const int h = gfx::wrappedTextHeight(msg, area.w, 1);
+        rows.push_back(ui::textBlock({area.x, dy + 10, area.w, h}, msg, mutOf(a)));
+        dy += h + 14;
     }
     for (auto& w : a.worlds) {
         ui::Node row = ui::panel({area.x, dy, area.w, 76}, {
@@ -3340,8 +3356,9 @@ ui::Node buildWorlds(AppState& a) {
 
     std::vector<ui::Node> rows;
     if (a.worlds.empty()) {
-        rows.push_back(ui::text({area.x, area.y + 8, area.w, 40},
-            "No worlds yet. Tap + to import a .mcworld, or N to create a flat world.", mutOf(a)));
+        const std::string msg = "No worlds yet. Tap + to import a .mcworld, or N to create a flat world.";
+        rows.push_back(ui::textBlock({area.x, area.y + 8, area.w,
+                                      gfx::wrappedTextHeight(msg, area.w, 1)}, msg, mutOf(a)));
     }
     int idx = 0;
     // The rows live INSIDE the list, so they must start at the list's top.
@@ -3438,9 +3455,12 @@ ui::Node buildBrowser(AppState& a) {
         dy += kRowH + 4;
     }
     if (rows.empty()) {
-        rows.push_back(ui::text({kPad, listTop + 8, a.w - 2 * kPad, 40},
-            a.browseEntries.empty() ? "This folder cannot be read. Allow 'All files access' and try again."
-                                    : "No matching files in this folder.", mutOf(a)));
+        const std::string msg = a.browseEntries.empty()
+            ? "This folder cannot be read. Allow 'All files access' and try again."
+            : "No matching files in this folder.";
+        const int width = a.w - 2 * kPad;
+        rows.push_back(ui::textBlock({kPad, listTop + 8, width,
+                                      gfx::wrappedTextHeight(msg, width, 1)}, msg, mutOf(a)));
     }
     a.contentBottom = dy + a.scrollY;   // content height for the scroll clamp
     // The rows were never attached to the page: the browser rendered empty
@@ -4189,22 +4209,11 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
 // ---- screen dispatch -------------------------------------------------------
 ui::Node buildScreen(AppState& a);
 
-// Wrap a message into lines that fit `width` design units.
-inline std::vector<std::string> wrapText(const gfx::Canvas& c, const std::string& msg, int width) {
-    std::vector<std::string> out;
-    if (msg.empty()) return out;
-    std::string line;
-    for (auto& w : gfx::split(msg, ' ')) {
-        if (c.textWidth(line + " " + w) > width && !line.empty()) {
-            out.push_back(line);
-            line = w;
-        } else {
-            if (!line.empty()) line += " ";
-            line += w;
-        }
-    }
-    if (!line.empty()) out.push_back(line);
-    return out;
+// Thin adapter so dialogs use the same wrapping algorithm as textBlock nodes.
+// Keeping a second word-only implementation here used to let long unbroken
+// words overflow the dialog; it also ignored explicit newlines.
+inline std::vector<std::string> wrapText(const gfx::Canvas&, const std::string& msg, int width) {
+    return gfx::wrapText(msg, width, 1);
 }
 
 std::vector<ui::Node> buildDialogBody(AppState& a, int contentW, int& outHeight);
@@ -4276,7 +4285,10 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         int contentW = dw - 2 * pad;
 
         std::vector<std::string> mlines = wrapText(canvas, a.dialog.message, contentW);
-        int msgH = (int)mlines.size() * (gfx::kGlyphH + 3);
+        int msgH = gfx::wrappedTextHeight(a.dialog.message, contentW, 1);
+        // A dialog taller than the viewport scrolls its message; never clip
+        // the last wrapped line silently.
+        if (msgH > 0) msgH += 2;
 
         int bodyH = 0;
         std::vector<ui::Node> body = buildDialogBody(a, contentW, bodyH);
@@ -4373,7 +4385,8 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         canvas.roundRect(d, 10, a.theme.surface);
         canvas.pushClip(d);
         canvas.text(d.x + 14, d.y + 12, a.progressTitle, a.theme.onSurface);
-        canvas.text(d.x + 14, d.y + 32, a.progressMsg, a.theme.onSurfaceMuted);
+        canvas.textWrapped({d.x + 14, d.y + 30, d.w - 28, 38}, a.progressMsg,
+                           a.theme.onSurfaceMuted);
         ui::Node prog;
         prog.kind = ui::Kind::Progress; prog.rect = {d.x + 14, d.y + 74, d.w - 28, 12};
         prog.value = std::to_string(a.progressValue); prog.bg = a.theme.primary;
@@ -4385,12 +4398,18 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     int ty = a.h - 60;
     for (auto it = a.toasts.rbegin(); it != a.toasts.rend(); ++it) {
         if (a.nowMs > it->untilMs) continue;
-        Rect t{14, ty, a.w - 28, 34};
+        // Toasts carry full sentences; size them from the wrapped line count
+        // instead of clipping every line after the first.
+        int lines = gfx::wrappedLineCount(it->message, a.w - 48, 1);
+        int th = std::max(34, lines * (gfx::kGlyphH + 3) + 12);
+        ty -= th - 34;   // keep the bottom edge of a single-line toast stable
+        Rect t{14, ty, a.w - 28, th};
         canvas.roundRect(t, 8, gfx::rgba(0x20, 0x20, 0x20, 220));
         canvas.pushClip(t);
-        canvas.text(t.x + 10, t.y + 8, it->message, gfx::rgb(0xff, 0xff, 0xff));
+        canvas.textWrapped({t.x + 10, t.y + 6, t.w - 20, t.h - 12}, it->message,
+                           gfx::rgb(0xff, 0xff, 0xff));
         canvas.popClip();
-        ty -= 40;
+        ty -= th + 6;
     }
 }
 
@@ -9785,6 +9804,47 @@ static ui::Node buildKeypadResult(AppState& a) {
               "M42 tree selection contrast, value ellipsis, and FAB clearance",
               "contrast=" + std::to_string(contrast) +
               " value=" + clipped + " fab=" + std::to_string(fabClear ? 1 : 0));
+    }
+
+    // M43: multiline text wraps to the available width, sizes its own height,
+    // and never forces wrapping onto single-line titles/buttons.
+    {
+        const std::string sentence =
+            "No worlds yet - import a .mcworld or create a flat world.";
+        std::vector<std::string> lines = gfx::wrapText(sentence, 140, 1);
+        bool widthsOk = lines.size() >= 2;
+        for (const auto& line : lines)
+            if (gfx::fontTextWidth(line, 1) > 140) widthsOk = false;
+
+        // An unbroken word must still be split (dialog messages use this path).
+        const std::string longWord(90, 'm');
+        std::vector<std::string> splitWord = gfx::wrapText(longWord, 60, 1);
+        bool wordOk = splitWord.size() >= 2;
+        for (const auto& line : splitWord)
+            if (gfx::fontTextWidth(line, 1) > 60 + gfx::fontTextWidth("m", 1))
+                wordOk = false;
+
+        AppState s = makeState(360, 780);
+        s.screen = S_HOME;
+        s.worlds.clear();
+        const ui::Node page = buildScreen(s);
+        const ui::Node* empty = nullptr;
+        const ui::Node* title = nullptr;
+        std::function<void(const ui::Node&)> collect = [&](const ui::Node& n) {
+            if (n.kind == ui::Kind::Text && n.text.find("No worlds yet") == 0) empty = &n;
+            if (n.kind == ui::Kind::Text && n.text == s.appName) title = &n;
+            for (const auto& k : n.kids) collect(k);
+        };
+        collect(page);
+        bool sized = empty && empty->multiline &&
+            empty->rect.h >= gfx::wrappedTextHeight(empty->text, empty->rect.w, 1);
+        bool singleLine = title && !title->multiline;
+        check(widthsOk && wordOk && sized && singleLine,
+              "M43 text wrapping height and single-line labels",
+              "lines=" + std::to_string(lines.size()) +
+              " split=" + std::to_string(splitWord.size()) +
+              " sized=" + std::to_string(sized ? 1 : 0) +
+              " title=" + std::to_string(singleLine ? 1 : 0));
     }
 
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
