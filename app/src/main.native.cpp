@@ -2520,9 +2520,22 @@ bool openDocument(AppState& a, const std::string& path, bool levelDat, std::stri
 #if !NBT_TESTABLE
 void requestStoragePermission();          // L0, device only
 void launchFilePicker(int mode);          // SAF / OS file manager, device only
+void beginNativeTextInput(AppState& a);   // keyboard bawaan perangkat (IME)
+void endNativeTextInput();
 #else
 inline void requestStoragePermission() {} // host tests have no Android
 inline void launchFilePicker(int) {}      // no OS picker on the host
+// Host test: IME tidak ada, tetapi flag keypad dipertahankan agar tes widget
+// lama tetap menguji alur field -> commit.
+inline void endNativeTextInput() {}
+inline void beginNativeTextInput(AppState& a) {
+    a.keypadOpen = true;
+    if (a.valueOpen)       { a.keypadTarget = "value";       a.keypadBuf = a.valueText; }
+    else if (a.addOpen)    { a.keypadTarget = "addName";     a.keypadBuf = a.addName; }
+    else if (a.renameOpen) { a.keypadTarget = "renameName";  a.keypadBuf = a.renameName; }
+    else if (a.ed.showSearch) { a.keypadTarget = "searchFilter"; a.keypadBuf = a.ed.filter; }
+    a.keypadNumeric = a.valueOpen && a.valueNumeric;
+}
 #endif
 bool saveDocument(AppState& a, const std::string& path, std::string& err);
 void pushToast(AppState& a, const std::string& msg, gfx::Color c);
@@ -2998,6 +3011,9 @@ void openDialog(AppState& a, const std::string& title, const std::string& msg,
 void closeDialog(AppState& a) {
     a.dialog = ui::Dialog{};
     a.dialogTargetIndex = -1;
+    a.keypadOpen = false;
+    a.keypadTarget.clear();
+    endNativeTextInput();   // tutup keyboard bawaan bila sedang aktif
 }
 
 // ---- recent files -----------------------------------------------------------
@@ -4216,8 +4232,16 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
             if (n.borderW) c.stroke(r, n.border, n.borderW);
             c.pushClip(r);
             if (!n.text.empty()) c.text(r.x + 8, r.y + 3, n.text, th.onSurfaceMuted);
-            c.textEllipsis({r.x + 8, r.y + 16, r.w - 16, r.h - 18}, n.value.empty() ? "(empty)" : n.value,
-                           n.value.empty() ? th.onSurfaceMuted : th.onSurface);
+            if (n.multiline) {
+                // Nilai panjang/berbaris dibungkus, tidak dipotong dengan "...".
+                const std::string shown = n.value.empty() ? std::string("(empty)") : n.value;
+                c.textWrapped({r.x + 8, r.y + 16, r.w - 16, r.h - 20}, shown,
+                              n.value.empty() ? th.onSurfaceMuted : th.onSurface);
+            } else {
+                c.textEllipsis({r.x + 8, r.y + 16, r.w - 16, r.h - 18},
+                               n.value.empty() ? "(empty)" : n.value,
+                               n.value.empty() ? th.onSurfaceMuted : th.onSurface);
+            }
             c.popClip();
             break; }
         case ui::Kind::SearchField: {
@@ -4381,12 +4405,14 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         mutRef.uiRoot->kids.push_back(scrim);
     };
 
-    // ---- keypad: bottom sheet, topmost layer --------------------------
-    int sheetH = 0, sheetY = 0;
+    // ---- keypad: hanya dipakai host test; perangkat memakai IME --------
+    [[maybe_unused]] int sheetH = 0, sheetY = 0;
+#if NBT_TESTABLE
     if (a.keypadOpen) {
         sheetH = std::min(a.h * 46 / 100, 430);
         sheetY = a.h - sheetH;
     }
+#endif
 
     // ---- modal dialog --------------------------------------------------
     if (a.dialog.open) {
@@ -4480,7 +4506,8 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         canvas.popClip();
     }
 
-    // ---- keypad sheet (drawn last: it must never hide under a dialog) ----
+#if NBT_TESTABLE
+    // ---- keypad sheet (host test saja; di device tidak digambar) -------
     if (a.keypadOpen) {
         if (!a.dialog.open) addModalScrim();
         canvas.roundRect({0, sheetY, a.w, sheetH + 24}, 16, a.theme.surface);
@@ -4490,6 +4517,7 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
             mutRef.uiRoot->kids.push_back(k);
         }
     }
+#endif
 
     // ---- progress dialog ----
     if (a.progressOpen) {
@@ -4700,7 +4728,7 @@ void back(AppState& a) {
     // Modals close first, exactly like DrawerActivity's OnBackPressedCallback.
     if (a.drawerOpen) { a.drawerOpen = false; return; }
     if (a.dialog.open) { closeDialog(a); return; }
-    if (a.keypadOpen) { a.keypadOpen = false; return; }
+    if (a.keypadOpen) { a.keypadOpen = false; endNativeTextInput(); return; }
     if (a.menuOpen) { a.menuOpen = false; return; }
     if (a.screen == S_HOME) { a.wantExit = true; return; }   // exit only from home
     // Preserve unsaved edits with the reference wording; otherwise go home at once.
@@ -4907,42 +4935,27 @@ inline std::vector<ui::Node> buildDialogBody(AppState& a, int contentW, int& out
 
     // --- value editor -----------------------------------------------------
     if (a.valueOpen) {
-        add(text({0, 0, contentW, 18},
-            std::string("Type: ") + nbt::typeName(a.valueType), th.onSurfaceMuted));
-        Node f = field({0, 0, contentW, 34}, "value", a.valueText, A_KEY_OPEN, a.valueNumeric);
+        // Judul dialog sudah memuat "Type: ...", jadi tidak diulang di body.
+        // Keyboard bawaan perangkat: tidak ada lagi deretan tombol angka/abc.
+        // Nilai String boleh multi-baris dan dibungkus; tinggi field memakai
+        // lebar yang SAMA dengan textWrapped (r.w - 16) + satu baris margin,
+        // sehingga baris terakhir tidak pernah terpotong saat pengguna mengetik.
+        const bool multilineValue = (a.valueType == nbt::Type::String);
+        int fieldH = 34;
+        if (multilineValue) {
+            const std::string shown = a.valueText.empty() ? std::string("(empty)") : a.valueText;
+            const int lines = std::min(10, gfx::wrappedLineCount(shown, contentW - 16, 1));
+            fieldH = 20 + (lines + 1) * (gfx::kGlyphH + 3);
+        }
+        Node f = field({0, 0, contentW, fieldH}, "value", a.valueText,
+                       A_KEY_OPEN, a.valueNumeric);
+        f.multiline = multilineValue;
         f.bg = th.background; f.border = th.outline; f.borderW = 1;
         add(f);
         if (!a.valueError.empty())
             add(text({0, 0, contentW, 18}, a.valueError, th.error));
-        if (a.valueNumeric) {
-            std::vector<Node> keys;
-            int kw = (contentW - 9 * 2) / 10;
-            int kx = 0;
-            for (const char* p = "1234567890"; *p; ++p) {
-                Node k = button({kx, 0, kw - 2, 30}, std::string(1, *p),
-                                th.primary, th.onPrimary, A_KEY_TAP);
-                k.index = (int)(unsigned char)*p;      // the character travels with the key
-                keys.push_back(k);
-                kx += kw;
-            }
-            add(panel({0, 0, contentW, 30}, keys));
-            // sign / decimal point / clear
-            std::vector<Node> keys2;
-            int kw2 = (contentW - 2 * 2) / 3;
-            kx = 0;
-            for (const char* p : {"-", "."}) {
-                Node k = button({kx, 0, kw2 - 2, 30}, std::string(p),
-                                th.surface, th.onSurface, A_KEY_TAP);
-                k.index = (int)(unsigned char)p[0];
-                keys2.push_back(k);
-                kx += kw2;
-            }
-            Node clr = button({kx, 0, kw2 - 2, 30}, "CLR", th.surface, th.onSurface, A_KEY_CLEAR);
-            keys2.push_back(clr);
-            add(panel({0, 0, contentW, 30}, keys2));
-        } else {
-            add(button({0, 0, contentW, 30}, "Type text", th.primary, th.onPrimary, A_KEY_OPEN));
-        }
+        add(text({0, 0, contentW, 18},
+                 "Tap the field to type with the device keyboard", th.onSurfaceMuted));
     }
     // --- add tag -----------------------------------------------------------
     else if (a.addOpen) {
@@ -6205,6 +6218,7 @@ inline void handleAction(AppState& a, int act) {
                 a.keypadTarget = "flatThickness";
                 openKeypad(a, "flatThickness", true,
                            std::to_string(a.flatLayers[a.ed.selected].count));
+                beginNativeTextInput(a);
             }
             break;
         case A_FLAT_CREATE: {
@@ -6377,7 +6391,7 @@ inline void handleAction(AppState& a, int act) {
             applyKey(a, ch);
             break; }
         case A_KEY_OPEN:
-            openKeypadForActive(a);
+            beginNativeTextInput(a);   // keyboard bawaan perangkat, bukan sheet kustom
             break;
         case A_KEY_CLEAR:
             keypadClear(a);
@@ -6406,6 +6420,7 @@ inline void handleAction(AppState& a, int act) {
             }
             a.keypadOpen = false;
             a.keypadTarget.clear();
+            endNativeTextInput();
             break; }
 
         default:
@@ -6992,6 +7007,91 @@ static int shareMcWorldWithMinecraft(const std::string& fileName) {
     if (env->ExceptionCheck()) env->ExceptionClear();
     if (attached) act->vm->DetachCurrentThread();
     return status;
+}
+
+// ---- keyboard bawaan perangkat (IME) ---------------------------------------
+// Tidak ada lagi keyboard gambar: field memanggil EditText transparan di Java,
+// lalu setiap ketikan dikirim balik lewat onNativeTextChanged.
+void beginNativeTextInput(AppState& a) {
+    std::string initial;
+    bool numeric = false, multiline = false;
+    if (a.valueOpen) {
+        initial = a.valueText;
+        numeric = a.valueNumeric;
+        multiline = (a.valueType == nbt::Type::String);
+        a.keypadTarget = "value";
+    } else if (a.addOpen) {
+        initial = a.addName; a.keypadTarget = "addName";
+    } else if (a.renameOpen) {
+        initial = a.renameName; a.keypadTarget = "renameName";
+    } else if (a.keypadTarget == "flatThickness") {
+        initial = a.flatDraft; numeric = true;
+    } else if (a.ed.showSearch) {
+        initial = a.ed.filter; a.keypadTarget = "searchFilter";
+    }
+    a.keypadBuf = initial;
+    a.keypadOpen = true;
+    a.keypadNumeric = numeric;
+
+    ANativeActivity* act = g_plat.activity.load(std::memory_order_acquire);
+    if (!act || !act->vm) return;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    jint rc = act->vm->GetEnv((void**)&env, JNI_VERSION_1_6);
+    if (rc == JNI_EDETACHED) {
+        if (act->vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        attached = true;
+    } else if (rc != JNI_OK) return;
+    do {
+        if (!g_appActivityClass) break;
+        jmethodID m = env->GetStaticMethodID(g_appActivityClass, "beginTextInput",
+                                             "(Ljava/lang/String;ZZ)V");
+        if (env->ExceptionCheck()) { env->ExceptionClear(); m = nullptr; }
+        if (!m) break;
+        jstring js = env->NewStringUTF(initial.c_str());
+        env->CallStaticVoidMethod(g_appActivityClass, m, js,
+                                  numeric ? JNI_TRUE : JNI_FALSE,
+                                  multiline ? JNI_TRUE : JNI_FALSE);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(js);
+    } while (false);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (attached) act->vm->DetachCurrentThread();
+}
+
+void endNativeTextInput() {
+    ANativeActivity* act = g_plat.activity.load(std::memory_order_acquire);
+    if (!act || !act->vm) return;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    jint rc = act->vm->GetEnv((void**)&env, JNI_VERSION_1_6);
+    if (rc == JNI_EDETACHED) {
+        if (act->vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        attached = true;
+    } else if (rc != JNI_OK) return;
+    if (g_appActivityClass) {
+        jmethodID m = env->GetStaticMethodID(g_appActivityClass, "endTextInput", "()V");
+        if (env->ExceptionCheck()) { env->ExceptionClear(); m = nullptr; }
+        if (m) env->CallStaticVoidMethod(g_appActivityClass, m);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (attached) act->vm->DetachCurrentThread();
+}
+
+extern "C" __attribute__((visibility("default")))
+void Java_com_nbteditor_MainActivity_onNativeTextChanged(JNIEnv* env, jclass, jstring s) {
+    if (!s) return;
+    const char* chars = env->GetStringUTFChars(s, nullptr);
+    if (!chars) return;
+    const std::string text(chars);
+    env->ReleaseStringUTFChars(s, chars);
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    AppState& a = g_state;
+    if (a.valueOpen)          a.valueText = text;
+    else if (a.addOpen)       a.addName = text;
+    else if (a.renameOpen)    a.renameName = text;
+    else if (a.keypadTarget == "flatThickness") a.flatDraft = text;
+    else if (a.keypadTarget == "searchFilter")  a.ed.filter = text;
 }
 
 // getCacheDir()/mcworld is the app-private cache; internalDataPath points at
@@ -8320,7 +8420,9 @@ static ui::Node buildKeypadResult(AppState& a) {
         ui::Node pd = buildDialogNodesResult(a);
         int total = 0, withAct = 0;
         buttonsHaveActions(pd, total, withAct);
-        check(total > 0 && total == withAct, "M4 value editor has controls",
+        const ui::Node* valueField = findActionNode(pd, A_KEY_OPEN);
+        check(valueField && valueField->kind == ui::Kind::Field && total == withAct,
+              "M4 value editor has controls",
               std::to_string(total) + " buttons, " + std::to_string(total - withAct) + " dead");
         check(a.dialog.pos == "SAVE" && a.dialog.neg == "CANCEL", "M4 value dialog buttons");
         a.valueOpen = false;
@@ -8715,8 +8817,11 @@ static ui::Node buildKeypadResult(AppState& a) {
         uint32_t child = s.ed.doc.arena[s.ed.doc.root].kids[0];
         openValueEditor(s, child);
         int total = 0, withAct = 0;
-        buttonsHaveActions(buildDialogNodesResult(s), total, withAct);
-        check(total > 0 && total == withAct, "M12 value dialog buttons actionable");
+        const ui::Node dialogResult = buildDialogNodesResult(s);
+        buttonsHaveActions(dialogResult, total, withAct);
+        const ui::Node* vField = findActionNode(dialogResult, A_KEY_OPEN);
+        check(vField && vField->kind == ui::Kind::Field && total == withAct,
+              "M12 value dialog buttons actionable");
         s.valueOpen = false;
         s.keypadOpen = true; s.keypadTarget = "value";
         buttonsHaveActions(buildKeypadResult(s), total, withAct);
@@ -8936,26 +9041,45 @@ static ui::Node buildKeypadResult(AppState& a) {
         openValueEditor(s, intIdx);
         int bodyH = 0;
         std::vector<ui::Node> body = buildDialogBody(s, 260, bodyH);
-        const ui::Node* five = nullptr;
-        const ui::Node* clr = nullptr;
+        const ui::Node* numericField = nullptr;
         std::function<void(const ui::Node&)> find = [&](const ui::Node& n) {
-            if (n.kind == ui::Kind::Button && n.action == A_KEY_TAP && n.text == "5" && !five) five = &n;
-            if (n.kind == ui::Kind::Button && n.action == A_KEY_CLEAR && !clr) clr = &n;
+            if (n.kind == ui::Kind::Field && n.action == A_KEY_OPEN && !numericField) numericField = &n;
             for (auto& k : n.kids) find(k);
         };
         for (auto& b : body) find(b);
-        bool typed = false, cleared = false;
-        if (five) {
-            s.valueText.clear();
-            dispatchHit(s, *five, false);
-            typed = (s.valueText == "5");
-        }
-        if (clr) {
-            dispatchHit(s, *clr, false);
-            cleared = s.valueText.empty();
-        }
-        check(typed && cleared, "M18 inline numeric pad types and CLR clears (B4)",
-              "typed=" + std::to_string(typed) + " cleared=" + std::to_string(cleared));
+        // IME perangkat menulis langsung ke buffer nilai; tombol kustom tidak ada.
+        const bool noInlinePad = std::none_of(body.begin(), body.end(), [](const ui::Node& n) {
+            return n.kind == ui::Kind::Button &&
+                   (n.action == A_KEY_TAP || n.action == A_KEY_CLEAR);
+        });
+        s.valueText = "1234";                    // simulasi onNativeTextChanged
+        commitValue(s);
+        const bool committed = s.valueError.empty() &&
+                               s.ed.doc.arena[intIdx].i == 1234;
+
+        // String multi-baris memakai field wrap-text yang lebih tinggi.
+        AppState m = makeState(360, 780);
+        m.screen = S_TREE;
+        m.ed = EditorState{};
+        m.ed.doc = newRootCompound();
+        m.ed.pathIdx = {m.ed.doc.root};
+        uint32_t sIdx = (uint32_t)m.ed.doc.arena.size();
+        { nbt::Node n; n.type = nbt::Type::String; n.name = "note";
+          n.s = "baris satu\nbaris dua yang cukup panjang untuk dibungkus";
+          m.ed.doc.arena[0].kids.push_back(sIdx); m.ed.doc.arena.push_back(std::move(n)); }
+        openValueEditor(m, sIdx);
+        int mh = 0;
+        auto mbody = buildDialogBody(m, 260, mh);
+        const ui::Node wrappedResult = ui::panel({0, 0, 360, 800}, std::move(mbody));
+        const ui::Node* wrappedField = findActionNode(wrappedResult, A_KEY_OPEN);
+        const bool multiline = wrappedField && wrappedField->multiline &&
+                               wrappedField->rect.h > 34 &&
+                               gfx::wrappedLineCount(m.valueText, 240, 1) > 1;
+        check(numericField && !numericField->multiline && noInlinePad && committed && multiline,
+              "M18 device IME replaces inline pad, multiline values wrap",
+              "field=" + std::to_string(numericField ? 1 : 0) +
+              " committed=" + std::to_string(committed ? 1 : 0) +
+              " multiline=" + std::to_string(multiline ? 1 : 0));
     }
 
     // M19 (B2): the browser row tap must select the file, not the label.

@@ -9992,6 +9992,29 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 22. Edit nilai memakai keyboard perangkat + nilai multi-baris wrap (patch 1.7.19–1.7.20)
+
+Permintaan: "untuk edit nilai di nbt editor untuk keyboard pakai bawaan device aja jadi gak perlu buat tampilan keyboard lagi dan untuk nilai yang beluber pakai wrap text agar masih nyaman untuk di edit".
+
+#### 22.1 Akar masalah & pendekatan
+- `AppState::keypadOpen` dulu memicu **sheet keyboard gambar** (`buildKeypadSheet`) dengan tombol huruf/angka, deretan tombol angka inline di dialog nilai, dan tombol "Type text". Tidak ada IME asli.
+- Field nilai memakai `textEllipsis` satu baris, sehingga string panjang/berbaris terpotong.
+
+#### 22.2 Perubahan
+- **Jembatan IME baru** `app/java/com/nbteditor/NativeTextInput.java`: `EditText` 1×1 px transparan yang tetap *visible/focusable*, ditambahkan ke `Activity` (`addContentView`), memakai `InputMethodManager.showSoftInput`, `TextWatcher` meneruskan tiap ketikan ke native. `MainActivity` menambah `beginTextInput`, `endTextInput`, dan native callback `onNativeTextChanged(String)`.
+- Native: `beginNativeTextInput()` / `endNativeTextInput()` memanggil bridge lewat global-ref class `MainActivity` (thread render, aman untuk Infinix — tidak memakai `FindClass`). Callback JNI menulis ke buffer aktif (`valueText` / `addName` / `renameName` / `ed.filter` / `flatDraft`) di bawah `g_stateMutex`.
+- **Keyboard kustom tidak dirender lagi di perangkat** (blok sheet dibatasi `#if NBT_TESTABLE` untuk tes host). Semua field — nilai NBT, nama tag, rename, filter, ketebalan layer — kini memakai IME perangkat.
+- Field nilai:**deretan tombol angka dan tombol "Type text" dihapus**; tetap satu field bertanda `A_KEY_OPEN` yang membuka IME pada tap.
+- **Wrap untuk nilai panjang/multi-baris**: field String memakai `Node.multiline = true`, dirender dengan `c.textWrapped()`. Tinggi field dihitung dari `wrappedLineCount` dengan lebar yang **sama** dengan perender (`contentW - 16`) ditambah satu baris margin (maks 10 baris) — perbaikan setelah ditemukan baris terakhir terpotong saat uji. Teks "Type: …" yang duplikat dihapus.
+- `closeDialog()`, `back()`, dan `A_KEY_ENTER` kini menutup IME (`endNativeTextInput()`).
+- Tes host M4/M12/M18 diperbarui: tidak lagi mencari tombol numeric pad, melainkan memastikan field `A_KEY_OPEN` ada, commit nilai lewat buffer IME berhasil, dan field String multi-baris lebih tinggi serta ter-wrap.
+
+#### 22.3 Verifikasi
+- **Host:** 64/64 + 86/86 lulus dengan ASan/UBSan. Dua use-after-free sementara di tes (pointer ke Node dari temporary) diperbaiki dengan menyimpan Node lokal.
+- **Emulator API 37:** tap field → `mInputShown=true`, `mServedView=android.widget.EditText` milik aplikasi; mengetik `HelloIME` muncul di field native dan **SAVE** menyimpan nilai ke tree (`BiomeOverride HelloIME`, flag unsaved muncul). Teks multi-baris panjang tampil dalam 4 baris wrap tanpa terpotong. Stres 12× buka/tutup dialog + IME: pid stabil, tanpa ANR/FATAL/tombstone.
+- **Infinix X6528B:** terpasang v1.7.20, editor nilai menampilkan **keyboard bawaan perangkat** (tema lokal) dengan nilai JSON panjang ter-wrap rapi di field; perangkat terputus sebelum round-trip ketikan selesai, jadi ketikan-SAVE di Infinix **belum** diklaim terverifikasi (di emulator sudah).
+- APK: `out/NBTEditor.apk` **v1.7.20 (code 41)**.
+
 ### 21. Ikon tipe tag dari PNG asli `.xapk` (patch 1.7.18)
 
 Permintaan: "untuk icon setiap jenis tag pakai file .png untuk asset nya cari di .xapk".

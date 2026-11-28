@@ -25,6 +25,17 @@ public class MainActivity extends NativeActivity {
         return FilePickerActivity.openInMinecraft(fileName);
     }
 
+    /** Diteruskan dari EditText transparan (keyboard bawaan perangkat). */
+    public static native void onNativeTextChanged(String text);
+
+    public static void beginTextInput(String initial, boolean numeric, boolean multiline) {
+        NativeTextInput.begin(initial, numeric, multiline);
+    }
+
+    public static void endTextInput() {
+        NativeTextInput.end();
+    }
+
     @Override
     public void onBackPressed() {
         boolean handled = false;
@@ -42,5 +53,6 @@ public class MainActivity extends NativeActivity {
         // Dibutuhkan FilePickerActivity.openInMinecraft() walau SAF picker
         // belum pernah dibuka (misal langsung memilih "Open in Minecraft").
         FilePickerActivity.sContext = getApplicationContext();
+        NativeTextInput.attach(this);
     }
 }
