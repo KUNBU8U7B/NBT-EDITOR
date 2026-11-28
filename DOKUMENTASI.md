@@ -9992,6 +9992,22 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 21. Ikon tipe tag dari PNG asli `.xapk` (patch 1.7.18)
+
+Permintaan: "untuk icon setiap jenis tag pakai file .png untuk asset nya cari di .xapk".
+
+Audit aset: `.ref_extract/apktool_out/res/drawable/` berisi 11 PNG asli `nbt_byte`, `nbt_short`, `nbt_int`, `nbt_long`, `nbt_float`, `nbt_double`, `nbt_byte_arr`, `nbt_string`, `nbt_list`, `nbt_compound`, `nbt_int_arr` (192×256, colormap). Tidak ada `nbt_long_arr` — sesuai catatan §14 referensi memang hanya 11 drawable untuk 12 tipe.
+
+Pemetaan diambil dari smali `h0/c.smali` (`onBindViewHolder`, `packed-switch 0x1`): ordinal enum `x2/a` = id tag NBT, sehingga 1→`nbt_byte`, 2→`nbt_short`, …, 11→`nbt_int_arr`. Untuk elemen array, referensi memakai ikon tipe elemennya (`nbt_byte` / `nbt_int`).
+
+Perubahan:
+- 11 PNG disalin apa adanya ke **`app/assets/nbtTypeIcons/`** dan dimasukkan ke APK (asset di-verifikasi oleh `scripts/build_apk_host.sh`).
+- `typeIconPath(nbt::Type)` memetakan tipe ke `asset:nbtTypeIcons/nbt_*.png`; **LongArray memakai `nbt_long.png`** karena referensi tidak menyediakan ikon khusus.
+- Tree row sekarang menggambar PNG 24×32 (aspect 3:4 asli, tidak dicrop) di dalam tile 32×32; glyph huruf (`B`, `I`, …) tetap sebagai fallback bila aset gagal dimuat (mis. build host).
+- Pemilih tipe pada dialog **Add tag** juga memakai PNG yang sama (tombol dengan `imagePath`, teks digeser ke sisa ruang).
+
+**Verifikasi:** tes host M51 memeriksa 12 pemetaan + keberadaan file + pemakaian pada tree node → lulus; **64/64 + 86/86** tes host dengan ASan/UBSan. Di emulator API 37, tree `level.dat` menampilkan ikon B/I/T sesuai tipe dan dialog Add tag menampilkan 12 ikon berwarna; tidak ada crash (pid stabil). APK **v1.7.18 (code 39)**.
+
 ### 20. Kampanye uji kestabilan menyeluruh (patch 1.7.17)
 
 Permintaan: "tolong uji kestabilan aplikasi dari segala aspek yang ada". Pengujian dibagi dua lapis: **host (ASan/UBSan)** dan **perangkat emulator API 37**.

@@ -117,6 +117,10 @@ with zipfile.ZipFile(apk) as z:
             "lib/arm64-v8a/libleveldb.so", "classes.dex",
             "assets/entityIcons/cow.png", "assets/entityIcons/steve.png",
             "assets/ui/home.png"}
+    # 11 ikon tipe NBT diambil dari drawable .xapk referensi.
+    need |= {"assets/nbtTypeIcons/nbt_" + n + ".png" for n in
+             ("byte", "short", "int", "long", "float", "double", "byte_arr",
+              "string", "list", "compound", "int_arr")}
     if need - names:
         raise SystemExit("APK missing: " + ", ".join(sorted(need - names)))
     packed = z.read("lib/arm64-v8a/libnbt.so")

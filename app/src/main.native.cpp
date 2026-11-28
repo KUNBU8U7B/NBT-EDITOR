@@ -3136,6 +3136,39 @@ inline const char* typeGlyph(nbt::Type t) {
     }
 }
 
+// Ikon tipe NBT diambil langsung dari drawable .xapk referensi
+// (res/drawable/nbt_*.png, 192x256). Pemetaan ordinal mengikuti
+// h0/c.smali: 1=byte … 11=int_arr; referensi tidak punya nbt_long_arr,
+// jadi LongArray memakai ikon long. Fallback glyph tetap disimpan bila aset
+// gagal dimuat (mis. build host tanpa assets).
+inline const char* typeIconPath(nbt::Type t) {
+    switch (t) {
+        case nbt::Type::Byte:      return "asset:nbtTypeIcons/nbt_byte.png";
+        case nbt::Type::Short:     return "asset:nbtTypeIcons/nbt_short.png";
+        case nbt::Type::Int:       return "asset:nbtTypeIcons/nbt_int.png";
+        case nbt::Type::Long:      return "asset:nbtTypeIcons/nbt_long.png";
+        case nbt::Type::Float:     return "asset:nbtTypeIcons/nbt_float.png";
+        case nbt::Type::Double:    return "asset:nbtTypeIcons/nbt_double.png";
+        case nbt::Type::ByteArray: return "asset:nbtTypeIcons/nbt_byte_arr.png";
+        case nbt::Type::String:    return "asset:nbtTypeIcons/nbt_string.png";
+        case nbt::Type::List:      return "asset:nbtTypeIcons/nbt_list.png";
+        case nbt::Type::Compound:  return "asset:nbtTypeIcons/nbt_compound.png";
+        case nbt::Type::IntArray:  return "asset:nbtTypeIcons/nbt_int_arr.png";
+        case nbt::Type::LongArray: return "asset:nbtTypeIcons/nbt_long.png";
+        default:                   return "";
+    }
+}
+
+// Muat PNG aset dan gambar di dalam kotak tanpa memotong (aspect 3:4 asli).
+inline bool drawAssetIcon(gfx::Canvas& c, const std::string& path, gfx::Rect box) {
+    if (path.empty()) return false;
+    const std::string rel = path.rfind("asset:", 0) == 0 ? path.substr(6) : path;
+    auto img = gfx::loadAssetImage(rel);
+    if (!img || !img->ok()) return false;
+    c.image(box, *img);
+    return true;
+}
+
 gfx::Color typeColor(const gfx::Theme& th, nbt::Type t) {
     switch (t) {
         case nbt::Type::Byte:
@@ -3702,6 +3735,7 @@ ui::Node buildTree(AppState& a) {
             key, summary, accent, hasKids, open, (int)k == a.ed.selected, (int)k);
         row.id = entry.kind == TreeEntryKind::ArrayElement ? "array_element" : "tree_node";
         row.value = typeGlyph(rowType);
+        row.imagePath = typeIconPath(rowType);
         // Resolve the selection tint against the row surface.  The software
         // framebuffer is opaque; leaving alpha in this fill made the selected
         // row render as solid green and dropped the value below safe contrast.
@@ -4132,7 +4166,18 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
             else c.roundRect(r, n.radius, n.bg);
             if (n.selected) c.stroke(r, th.primary, 2);
             c.pushClip(r);
-            c.textCentered(r, n.text, n.fg, 1, n.bold);
+            // Pemilih tipe memakai PNG nbt_* yang sama dengan tree. Tombol
+            // lain tidak meng-set imagePath, jadi tampilannya tidak berubah.
+            int iconOffset = 0;
+            if (!n.imagePath.empty() &&
+                drawAssetIcon(c, n.imagePath,
+                              {r.x + 5, r.y + (r.h - 24) / 2, 18, 24})) {
+                iconOffset = 26;
+            }
+            Rect textRect = r;
+            textRect.x += iconOffset;
+            textRect.w -= iconOffset;
+            c.textCentered(textRect, n.text, n.fg, 1, n.bold);
             c.popClip();
             break; }
         case ui::Kind::IconTile: {
@@ -4222,10 +4267,15 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
             const int iconSize = 32;
             Rect ir{tx, r.y + (r.h - iconSize) / 2, iconSize, iconSize};
             c.roundRect(ir, 6, gfx::blendOpaque(n.accent, n.bg, 80));
-            std::string glyph = n.value.empty() ? std::string("?") : n.value;
-            int gw = c.textWidth(glyph, 1);
-            c.text(ir.x + std::max(1, (iconSize - gw) / 2),
-                   ir.y + (iconSize - gfx::kGlyphH) / 2, glyph, n.accent);
+            // PNG asli dari .xapk (24x32 mempertahankan aspect 192x256).
+            // Glyph huruf tetap dipakai sebagai fallback bila aset tidak ada.
+            if (!drawAssetIcon(c, n.imagePath,
+                               {ir.x + (ir.w - 24) / 2, ir.y + (ir.h - 32) / 2, 24, 32})) {
+                std::string glyph = n.value.empty() ? std::string("?") : n.value;
+                int gw = c.textWidth(glyph, 1);
+                c.text(ir.x + std::max(1, (iconSize - gw) / 2),
+                       ir.y + (iconSize - gfx::kGlyphH) / 2, glyph, n.accent);
+            }
             tx += iconSize + 12;
             // Key + summary are separate columns.  Reserve a bounded value
             // column so long names and values cannot overlap; long values keep
@@ -4916,6 +4966,7 @@ inline std::vector<ui::Node> buildDialogBody(AppState& a, int contentW, int& out
                 b.kind = Kind::Button;
                 b.rect = {c * (cw + 6), 0, cw, ch};
                 b.text = kShortNames[k];
+                b.imagePath = typeIconPath(all[k]);
                 b.bg = sel ? th.primary : th.surface;
                 b.fg = sel ? th.onPrimary : th.onSurface;
                 b.border = sel ? th.primary : th.outline;
@@ -10239,6 +10290,45 @@ static ui::Node buildKeypadResult(AppState& a) {
               " drained=" + std::to_string(drained ? 1 : 0) +
               " restart=" + std::to_string(restart ? 1 : 0) +
               " shutdown=" + std::to_string(partial.load()));
+    }
+
+    // M51: setiap tipe tag memetakan ke PNG asli .xapk yang tersedia.
+    {
+        struct Pair { nbt::Type type; const char* file; };
+        const Pair pairs[] = {
+            {nbt::Type::Byte, "nbt_byte.png"}, {nbt::Type::Short, "nbt_short.png"},
+            {nbt::Type::Int, "nbt_int.png"}, {nbt::Type::Long, "nbt_long.png"},
+            {nbt::Type::Float, "nbt_float.png"}, {nbt::Type::Double, "nbt_double.png"},
+            {nbt::Type::ByteArray, "nbt_byte_arr.png"}, {nbt::Type::String, "nbt_string.png"},
+            {nbt::Type::List, "nbt_list.png"}, {nbt::Type::Compound, "nbt_compound.png"},
+            {nbt::Type::IntArray, "nbt_int_arr.png"}, {nbt::Type::LongArray, "nbt_long.png"},
+        };
+        bool mapped = true;
+        for (const auto& p : pairs) {
+            const std::string path = typeIconPath(p.type);
+            if (path != std::string("asset:nbtTypeIcons/") + p.file) mapped = false;
+            std::ifstream f(std::string("app/assets/nbtTypeIcons/") + p.file, std::ios::binary);
+            if (!f.good()) mapped = false;
+        }
+        AppState s = makeState(360, 780);
+        s.screen = S_TREE;
+        s.ed = EditorState{};
+        s.ed.doc = newRootCompound();
+        s.ed.pathIdx = {s.ed.doc.root};
+        { nbt::Node n; n.type = nbt::Type::Int; n.name = "tagInt"; n.i = 7;
+          s.ed.doc.arena[s.ed.doc.root].kids.push_back((uint32_t)s.ed.doc.arena.size());
+          s.ed.doc.arena.push_back(std::move(n)); }
+        const ui::Node page = buildScreen(s);
+        const ui::Node* row = nullptr;
+        std::function<void(const ui::Node&)> collect = [&](const ui::Node& n) {
+            if (n.kind == ui::Kind::TreeRow && n.text == "tagInt") row = &n;
+            for (const auto& k : n.kids) collect(k);
+        };
+        collect(page);
+        const bool used = row && row->imagePath == "asset:nbtTypeIcons/nbt_int.png";
+        check(mapped && used, "M51 NBT type PNG icons",
+              "mapped=" + std::to_string(mapped ? 1 : 0) +
+              " tree=" + std::to_string(used ? 1 : 0));
     }
 
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
