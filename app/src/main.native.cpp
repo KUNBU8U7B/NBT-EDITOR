@@ -2427,6 +2427,12 @@ struct AppState {
     double mapCenterX = 0, mapCenterZ = 0;
     bool mapSelection = false;
     bool mapEdgeSwipe = false;
+    // Pinch state: two pointer ids, the world point under their midpoint at
+    // gesture start, and the initial finger distance / scale.
+    bool mapPinching = false;
+    int32_t mapPinchIdA = -1, mapPinchIdB = -1;
+    float mapPinchStartDist = 1.0f, mapPinchStartScale = 0.5f;
+    double mapPinchWorldX = 0, mapPinchWorldZ = 0;
     int64_t mapTapX = 0, mapTapZ = 0;
     std::vector<EntityChoice> entityChoices;   // entities in the tapped chunk
     bool pendingShareMcWorld = false;          // set by worker, handled on render thread
@@ -2435,6 +2441,12 @@ struct AppState {
 
 // ---- screen ids ------------------------------------------------------------
 enum Screen { S_HOME = 0, S_WORLDS, S_BROWSER, S_TREE, S_FLAT, S_HELP, S_MAP };
+
+// The app draws edge-to-edge; the status bar occupies the top ~24dp. These
+// layout constants are shared by the app bar and the map viewport geometry.
+constexpr int kTopInset = 24;
+constexpr int kBarInnerH = 52;
+constexpr int kBarH = kTopInset + kBarInnerH;   // 76 dp total
 
 // ---- Show Map gesture math --------------------------------------------------
 // Kept outside the platform input layer so the same code is exercised by host
@@ -2452,6 +2464,33 @@ inline void panMap(AppState& a, float dxPx, float dyUpPx) {
     const float bpd = mapBlocksPerPx(a);
     a.mapCenterX -= (double)dxPx / bpd;
     a.mapCenterZ += (double)dyUpPx / bpd;
+}
+
+// The map viewport always starts below the app bar: {0, kBarH, a.w, a.h-kBarH}.
+inline float mapViewportCenterY(const AppState& a) {
+    return kBarH + (a.h - kBarH) / 2.0f;
+}
+inline void mapWorldAt(const AppState& a, float px, float py,
+                       double& wx, double& wz) {
+    const float bpd = mapBlocksPerPx(a);
+    wx = a.mapCenterX + (px - a.w / 2.0f) / bpd;
+    wz = a.mapCenterZ + (py - mapViewportCenterY(a)) / bpd;
+}
+
+// Change scale while keeping a known world point anchored under a screen point.
+// This is the core of pinch zoom (and of any future zoom button): the world
+// under the fingers does not slide away while the image grows or shrinks.
+inline void zoomMapToWorldAt(AppState& a, double wx, double wz,
+                             float anchorPx, float anchorPy, float newScale) {
+    a.mapScale = std::max(kMapScaleMin, std::min(kMapScaleMax, newScale));
+    const float bpd = mapBlocksPerPx(a);
+    a.mapCenterX = wx - (anchorPx - a.w / 2.0f) / bpd;
+    a.mapCenterZ = wz - (anchorPy - mapViewportCenterY(a)) / bpd;
+}
+inline void zoomMapAt(AppState& a, float anchorPx, float anchorPy, float newScale) {
+    double wx = 0, wz = 0;
+    mapWorldAt(a, anchorPx, anchorPy, wx, wz);
+    zoomMapToWorldAt(a, wx, wz, anchorPx, anchorPy, newScale);
 }
 
 
@@ -3211,12 +3250,8 @@ std::vector<uint32_t> indexPathTo(AppState& a, uint32_t target) {
 // ============================================================================
 namespace app {
 
-// The app draws edge-to-edge; Android's status bar occupies the top ~24dp.
-// Reserving it keeps the toolbar title off the clock/battery icons (the old
-// layout centred the title in y=0..52, which overlapped the status bar).
-constexpr int kTopInset = 24;
-constexpr int kBarInnerH = 52;
-constexpr int kBarH = kTopInset + kBarInnerH;   // 76 dp total
+// kTopInset / kBarInnerH / kBarH live near AppState so the map gesture math
+// uses exactly the same viewport geometry as the app bar.
 constexpr int kRowH = 44;          // list row height (dp) — comfortable touch target
 constexpr int kActionW = 40;       // app bar action button
 constexpr int kPad = 16;           // standard horizontal padding
@@ -6419,10 +6454,16 @@ static std::mutex  g_frameMutex;
 
 // ---- input queue (filled by the looper callback, drained each frame) -------
 struct PendingEvent {
+    static constexpr int kMaxPointers = 2;
     int32_t action = 0;
-    float   x = 0, y = 0;
+    int     pointerCount = 0;
+    int32_t pointerId[kMaxPointers] = {-1, -1};
+    float   x[kMaxPointers] = {0, 0};
+    float   y[kMaxPointers] = {0, 0};
+    int32_t changedId = -1;             // pointer that went down / up
     int64_t ms = 0;
-    bool    down = false, up = false, move = false, cancel = false;
+    bool    down = false, pointerDown = false, up = false, pointerUp = false;
+    bool    move = false, cancel = false;
     bool    key = false, keyDown = false;
     int     keyCode = 0;
 };
@@ -6444,17 +6485,33 @@ static int looperInputCallback(int /*fd*/, int /*events*/, void*) {
         if (AInputQueue_getEvent(q, &ev) < 0 || !ev) break;
         int32_t type = AInputEvent_getType(ev);
         if (type == AINPUT_EVENT_TYPE_MOTION) {
-            int32_t a = AMotionEvent_getAction(ev) & AMOTION_EVENT_ACTION_MASK;
+            const int32_t rawAction = AMotionEvent_getAction(ev);
+            const int32_t a = rawAction & AMOTION_EVENT_ACTION_MASK;
             PendingEvent p;
             p.action = a;
-            p.x = AMotionEvent_getX(ev, 0);
-            p.y = AMotionEvent_getY(ev, 0);
+            p.pointerCount = std::min((size_t)PendingEvent::kMaxPointers,
+                                      (size_t)AMotionEvent_getPointerCount(ev));
+            // POINTER_DOWN / POINTER_UP carry the affected pointer in the high
+            // bits of the action. Without it a second finger was invisible and
+            // pinch zoom could never start.
+            const int32_t index = (rawAction >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT) &
+                                  AMOTION_EVENT_ACTION_POINTER_INDEX_MASK;
+            if (a == AMOTION_EVENT_ACTION_POINTER_DOWN ||
+                a == AMOTION_EVENT_ACTION_POINTER_UP) {
+                p.changedId = AMotionEvent_getPointerId(ev, index);
+            }
+            for (int i = 0; i < p.pointerCount; ++i) {
+                p.pointerId[i] = AMotionEvent_getPointerId(ev, i);
+                p.x[i] = AMotionEvent_getX(ev, i);
+                p.y[i] = AMotionEvent_getY(ev, i);
+            }
             p.down = (a == AMOTION_EVENT_ACTION_DOWN);
+            p.pointerDown = (a == AMOTION_EVENT_ACTION_POINTER_DOWN);
             p.up = (a == AMOTION_EVENT_ACTION_UP);
+            p.pointerUp = (a == AMOTION_EVENT_ACTION_POINTER_UP);
             p.move = (a == AMOTION_EVENT_ACTION_MOVE);
             p.cancel = (a == AMOTION_EVENT_ACTION_CANCEL);
             p.ms = AMotionEvent_getEventTime(ev) / 1000000;
-            LOGI("native motion action=%d x=%.0f y=%.0f", a, p.x, p.y);
             batch.push_back(p);
             AInputQueue_finishEvent(q, ev, 1);
         } else {
@@ -7127,10 +7184,11 @@ static void dispatchTouch(AppState& a) {
             }
             continue;
         }
-        const int ex = (int)(e.x / sc);
-        const int ey = (int)(e.y / sc);
+        const int ex = (int)(e.x[0] / sc);
+        const int ey = (int)(e.y[0] / sc);
         if (e.down) {
             a.touchActive = true; a.touchScrolled = false;
+            a.mapPinching = false;
             // Start inside the app but outside Android's system gesture edge
             // (x<=24dp is reserved by the OS); 28..80dp is safe.
             a.mapEdgeSwipe = (a.screen == S_MAP && ex >= 28 && ex <= 56);
@@ -7145,6 +7203,39 @@ static void dispatchTouch(AppState& a) {
             a.touchDownMs = e.ms;
             continue;
         }
+        if (e.pointerDown) {
+            // A second finger turns a Show Map drag into a pinch. Record the
+            // world point under the midpoint so zoom can stay anchored there.
+            if (!a.touchActive || a.screen != S_MAP || e.pointerCount < 2) continue;
+            const float ax = e.x[0] / sc, ay = e.y[0] / sc;
+            const float bx = e.x[1] / sc, by = e.y[1] / sc;
+            a.mapPinchIdA = e.pointerId[0];
+            a.mapPinchIdB = e.pointerId[1];
+            a.mapPinchStartDist = std::max(1.0f, std::hypot(ax - bx, ay - by));
+            a.mapPinchStartScale = a.mapScale;
+            mapWorldAt(a, (ax + bx) / 2, (ay + by) / 2,
+                       a.mapPinchWorldX, a.mapPinchWorldZ);
+            a.mapPinching = true;
+            a.mapEdgeSwipe = false;
+            a.drawerTouch = false;
+            a.touchScrolled = true;      // a pinch must never end in a tap
+            continue;
+        }
+        if (e.pointerUp) {
+            if (!a.mapPinching) continue;
+            a.mapPinching = false;
+            // Re-anchor the remaining finger so one-finger pan resumes without
+            // a jump when one of the two fingers is lifted.
+            for (int i = 0; i < e.pointerCount; ++i) {
+                if (e.pointerId[i] == e.changedId) continue;
+                a.touchStartX = a.touchLastX = (int)(e.x[i] / sc);
+                a.touchStartY = a.touchLastY = (int)(e.y[i] / sc);
+                break;
+            }
+            a.mapEdgeSwipe = false;
+            a.drawerTouch = false;
+            continue;
+        }
         if (e.move) {
             if (!a.touchActive) continue;
             int fingerDx = ex - a.touchLastX;
@@ -7152,6 +7243,25 @@ static void dispatchTouch(AppState& a) {
             // Show Map: edge swipe opens the aside (DrawerLayout behaviour),
             // dragging anywhere else pans the world; no rigid coordinates.
             if (a.screen == S_MAP) {
+                if (a.mapPinching && e.pointerCount >= 2) {
+                    int ia = -1, ib = -1;
+                    for (int i = 0; i < e.pointerCount; ++i) {
+                        if (e.pointerId[i] == a.mapPinchIdA) ia = i;
+                        if (e.pointerId[i] == a.mapPinchIdB) ib = i;
+                    }
+                    if (ia >= 0 && ib >= 0) {
+                        const float ax = e.x[ia] / sc, ay = e.y[ia] / sc;
+                        const float bx = e.x[ib] / sc, by = e.y[ib] / sc;
+                        const float dist = std::hypot(ax - bx, ay - by);
+                        const float midX = (ax + bx) / 2, midY = (ay + by) / 2;
+                        const float scale = a.mapPinchStartScale * dist / a.mapPinchStartDist;
+                        zoomMapToWorldAt(a, a.mapPinchWorldX, a.mapPinchWorldZ,
+                                         midX, midY, scale);
+                        a.touchScrolled = true;
+                        a.touchLastX = (int)midX; a.touchLastY = (int)midY;
+                    }
+                    continue;
+                }
                 int totalDx = ex - a.touchStartX;
                 if (a.mapEdgeSwipe && totalDx > 55) {
                     a.drawerOpen = true; a.drawerTouch = true;
@@ -7218,10 +7328,12 @@ static void dispatchTouch(AppState& a) {
         if (e.cancel) {
             a.touchActive = false;
             a.touchScrolled = false;
+            a.mapPinching = false;
             continue;
         }
         if (!e.up || !a.touchActive) continue;
         a.touchActive = false;
+        a.mapPinching = false;
         a.touchX = ex; a.touchY = ey;
         if (a.touchScrolled) continue;                     // that was a drag
 
@@ -9889,6 +10001,43 @@ static ui::Node buildKeypadResult(AppState& a) {
               "x=" + std::to_string(s.mapCenterX) +
               " z=" + std::to_string(s.mapCenterZ) +
               " zx=" + std::to_string(t.mapCenterX));
+    }
+
+    // M45: pinch zoom changes scale, keeps the world point under the fingers
+    // anchored, and respects min/max bounds without breaking one-finger drag.
+    {
+        AppState s = makeState(360, 780);
+        s.screen = S_MAP;
+        s.mapScale = 0.5f;
+        s.mapCenterX = 12.5; s.mapCenterZ = -7.25;
+
+        const float ax = 110.0f, ay = 300.0f;   // off-centre anchor
+        double beforeX = 0, beforeZ = 0;
+        mapWorldAt(s, ax, ay, beforeX, beforeZ);
+        // Two fingers moving from 100 px apart to 200 px apart double the scale.
+        const float zoomed = 0.5f * 200.0f / 100.0f;
+        zoomMapToWorldAt(s, beforeX, beforeZ, ax, ay, zoomed);
+        double afterX = 0, afterZ = 0;
+        mapWorldAt(s, ax, ay, afterX, afterZ);
+        const bool anchored = std::abs(afterX - beforeX) < 1e-6 &&
+                              std::abs(afterZ - beforeZ) < 1e-6 &&
+                              std::abs(s.mapScale - 1.0f) < 1e-6;
+
+        zoomMapAt(s, ax, ay, 1000.0f);
+        const bool maxOk = std::abs(s.mapScale - kMapScaleMax) < 1e-6;
+        zoomMapAt(s, ax, ay, 0.0001f);
+        const bool minOk = std::abs(s.mapScale - kMapScaleMin) < 1e-6;
+
+        // A one-finger drag must still work after a pinch.
+        const double xBefore = s.mapCenterX;
+        panMap(s, 10.0f, 0.0f);
+        const bool dragOk = std::abs(s.mapCenterX - xBefore +
+                                     10.0 / (16.0 * s.mapScale)) < 1e-6;
+        check(anchored && maxOk && minOk && dragOk,
+              "M45 pinch zoom anchor, bounds, and drag",
+              "scale=" + std::to_string(s.mapScale) +
+              " anchored=" + std::to_string(anchored ? 1 : 0) +
+              " drag=" + std::to_string(dragOk ? 1 : 0));
     }
 
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
