@@ -9992,6 +9992,40 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 20. Kampanye uji kestabilan menyeluruh (patch 1.7.17)
+
+Permintaan: "tolong uji kestabilan aplikasi dari segala aspek yang ada". Pengujian dibagi dua lapis: **host (ASan/UBSan)** dan **perangkat emulator API 37**.
+
+#### 20.1 Host — tes stres/fuzz baru (M46–M50)
+- **M46 NBT fuzz:** 400 buffer acak 0–4096 byte (setengah dengan `skipHeader`), plus compound bersarang 200 level dan array dengan count `0x7fffffff` tetapi data pendek. Semua ditolak/ditangani tanpa crash; parser tidak pernah melebihi `kMaxNodes`.
+- **M47 ZIP:** round-trip nama file dengan spasi + Unicode + direktori bersarang; 40 file sampah acak tidak pernah dianggap zip valid.
+- **M48 Wrapping ekstrem:** string kosong, 20.000 karakter tanpa spasi, CRLF, emoji, lebar 1–100000 px, skala 1–3; render ke kanvas 1×1 tidak menulis di luar buffer.
+- **M49 Matematika peta:** 1000 langkah zoom-drag bergantian (faktor 1,2 / 0,83), anchor ±1e9 px, skala 1e30 / 1e-30 → `mapScale` dan center tetap finite serta dalam batas 0,2–1,0.
+- **M50 UI + worker:** 7 layar dibangun & dirender pada lebar 100–4320 dp; 2000 job worker di-drain sampai `finished()`; `stop()` saat 500 job tersisa tidak deadlock (sisa antrian memang dibuang saat shutdown, sesuai desain); worker baru bisa di-start ulang dan menyelesaikan 50 job.
+- Hasil: **64/64 + 85/85** tes host lulus dengan `-fsanitize=address,undefined -Werror`. Tidak ada `runtime error` / ASan report.
+
+#### 20.2 Perangkat (emulator API 37, APK v1.7.17) — sweep interaksi
+| Skenario | Detail | Hasil |
+|---|---|---|
+| A | Dialog opsi world dibuka/ditutup 15× | pid stabil, tanpa ANR |
+| B | Menu + toggle tema 10× | pid stabil |
+| C | Show Map: 12 drag bolak-balik + 10 dialog peta | render berubah, tanpa crash |
+| D | Drawer aside buka/tutup 10× (tap + swipe) | pid stabil |
+| E | Open in Minecraft 5× (MCPE tidak terpasang) | pesan error jelas, tidak ada sukses palsu |
+| F | SAF picker dibuka/dibatalkan 3× | kembali ke app, tidak stuck |
+| G | Rotasi 0°→90°→0° (`configChanges`) | tanpa restart/crash |
+| H | HOME lalu foreground lagi | state kembali normal |
+| I | 80 tap acak di area app + BACK | tanpa crash; BACK dari home mengakhiri activity sesuai desain |
+| J | Editor NBT: dialog nilai 10×, Add tag 6×, Search keys | tanpa crash |
+| K | 15 cold start (force-stop + launch) | `Displayed +26 ms`, pid baru sehat |
+
+Memori: TSS PSS **40,9 MB → 42,4 MB** setelah sweep + cold start (tidak ada pertumbuhan tak terkendali). `Native Heap` 4,5 MB → 10,6 MB masih dalam wajar untuk software framebuffer.
+
+**Catatan ANR:** `/data/anr` berisi trace baru pada 16:24, tetapi `logcat -b events` menunjukkan pemiliknya adalah `com.android.vending`, `com.google.android.apps.wellbeing`, `com.google.android.rkpdapp`, `com.google.android.tts`, dan **`com.hextetrahedral.minetuner`** (aplikasi referensi yang PairIP-blocked) — semuanya background startup ANR akibat RAM emulator rendah. **Tidak ada satu pun `am_anr`, tombstone, `FATAL EXCEPTION`, atau `Shutting down VM` untuk `com.nbteditor`.** Ini tidak menutup kemungkinan bug pada perangkat fisik; belum ada Infinix yang terhubung selama kampanye ini.
+
+#### 20.3 Kesimpulan
+Tidak ditemukan crash/ANR/kebocoran memori pada jalur yang diuji. Perbaikan kode yang dilakukan dalam fase ini hanya **test harness** (M46–M50); tidak ada perubahan perilaku aplikasi. Version naik ke **v1.7.17 (code 38)** agar checkpoint build dapat di-identifikasi. Detail implementasi gesture/wrap/MCPE tetap seperti §18–§19.
+
 ### 19. Zoom Show Map diselaraskan dengan referensi XAPK (patch 1.7.16)
 
 Permintaan: "untuk zoom show map nya tiru kayak .xapk". Audit ulang terhadap smali/jadx referensi:

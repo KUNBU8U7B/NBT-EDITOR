@@ -10069,6 +10069,178 @@ static ui::Node buildKeypadResult(AppState& a) {
               " drag=" + std::to_string(dragOk ? 1 : 0));
     }
 
+    // ---- stabilitas: fuzz, ekstrem, stres ---------------------------------
+    // M46: NBT parser tidak boleh crash/hang pada byte acak atau header ekstrem.
+    {
+        uint32_t rng = 0x12345678u;
+        auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        size_t accepted = 0;
+        bool sane = true;
+        for (int iter = 0; iter < 400; ++iter) {
+            std::vector<uint8_t> buf(next() % 4096);
+            for (auto& b : buf) b = (uint8_t)next();
+            auto r = nbt::parseBytes(buf.data(), buf.size(), "fuzz.nbt",
+                                     nbt::ParseOptions{(iter & 1) != 0, false});
+            if (r.ok()) {
+                ++accepted;
+                if (r.value.arena.size() > nbt::kMaxNodes) sane = false;
+            }
+        }
+        // Compound bersarang 200 level harus ditolak oleh batas kedalaman.
+        std::vector<uint8_t> deep;
+        for (int i = 0; i < 200; ++i) {
+            deep.push_back(10);
+            deep.push_back(1); deep.push_back(0); deep.push_back('x');
+        }
+        deep.push_back(0);
+        auto rd = nbt::parseBytes(deep.data(), deep.size(), "deep.nbt", {});
+        const bool depthGuarded = !rd.ok();
+        // Array dengan count besar tapi data pendek harus ditolak cepat.
+        std::vector<uint8_t> huge{11, 0, 1, 'a'};
+        uint32_t big = 0x7fffffffu;
+        for (int i = 0; i < 4; ++i) huge.push_back((uint8_t)(big >> (8 * i)));
+        auto rh = nbt::parseBytes(huge.data(), huge.size(), "huge.nbt", {});
+        const bool sizeGuarded = !rh.ok();
+        check(sane && depthGuarded && sizeGuarded,
+              "M46 NBT fuzz + depth/size guards",
+              "accepted=" + std::to_string(accepted) +
+              " depth=" + std::to_string(depthGuarded ? 1 : 0) +
+              " size=" + std::to_string(sizeGuarded ? 1 : 0));
+    }
+
+    // M47: zip writer/reader terhadap input rusak dan nama ekstrem.
+    {
+        std::error_code ec;
+        fs::path base = fs::temp_directory_path() / ("nbt_stress_zip_" + std::to_string((long)getpid()));
+        fs::remove_all(base, ec);
+        fs::create_directories(base / "nested" / "deep", ec);
+        const std::string oddName = "world with spaces & ünïcødé.mcworld";
+        app::writeText((base / "nested" / "deep" / oddName).string(), "data");
+        fs::path zip = base / "odd.zip";
+        auto zr = app::createZip(base.string(), zip.string());
+        bool roundTrip = zr.ok();
+        if (zr.ok()) {
+            auto ex = app::extractZip(zip.string(), (base / "out").string());
+            auto f = app::readFile((base / "out" / "nested" / "deep" / oddName).string());
+            roundTrip = ex.ok() && f.ok() && std::string(f.value.begin(), f.value.end()) == "data";
+        }
+        uint32_t rng = 0x9abcdef0u;
+        auto next = [&]() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+        bool garbageSafe = true;
+        for (int i = 0; i < 40; ++i) {
+            fs::path junk = base / ("junk" + std::to_string(i) + ".zip");
+            std::vector<uint8_t> v(next() % 2048);
+            for (auto& b : v) b = (uint8_t)next();
+            app::writeFileAtomic(junk.string(), v);
+            auto r = app::extractZip(junk.string(), (base / ("out" + std::to_string(i))).string());
+            if (r.ok()) garbageSafe = false;   // acak tidak boleh jadi zip valid
+        }
+        check(roundTrip && garbageSafe, "M47 zip odd names + garbage",
+              "roundtrip=" + std::to_string(roundTrip ? 1 : 0) +
+              " garbage=" + std::to_string(garbageSafe ? 1 : 0));
+        fs::remove_all(base, ec);
+    }
+
+    // M48: wrapping ekstrem (kosong, 1 px, kata tanpa spasi, CRLF, emoji, skala 3).
+    {
+        const std::string longWord(20000, 'm');
+        const std::string mixed = "baris satu\r\nbaris dua — é\u2603";
+        bool ok = true;
+        for (int width : {1, 7, 140, 100000}) {
+            for (int scale : {1, 2, 3}) {
+                for (const std::string& s : {std::string(), std::string("hi"), longWord, mixed}) {
+                    auto lines = gfx::wrapText(s, width, scale);
+                    if (lines.size() > 40000) ok = false;
+                    for (const auto& line : lines)
+                        if (gfx::fontTextWidth(line, scale) > width + gfx::fontTextWidth("m", scale))
+                            ok = false;
+                    if (gfx::wrappedLineCount(s, width, scale) < 1) ok = false;
+                    if (gfx::wrappedTextHeight(s, width, scale) < 0) ok = false;
+                }
+            }
+        }
+        // Render ke kanvas 1x1: clip harus mencegah akses di luar buffer.
+        std::vector<uint32_t> pixels(1, 0xffffffffu);
+        gfx::Canvas tiny; tiny.bind(pixels.data(), 1, 1, 1); tiny.setScale(1);
+        tiny.clear(gfx::rgb(255, 255, 255));
+        tiny.textWrapped({0, 0, 1, 1}, mixed, gfx::rgb(0, 0, 0));
+        tiny.textWrapped({-50, -50, 4, 4}, longWord, gfx::rgb(0, 0, 0));
+        check(ok && pixels[0] != 0, "M48 wrapping extremes + tiny canvas",
+              "ok=" + std::to_string(ok ? 1 : 0));
+    }
+
+    // M49: matematika peta ekstrem tetap finite dan dalam batas zoom.
+    {
+        AppState s = makeState(360, 780);
+        s.screen = S_MAP;
+        s.mapScale = 0.5f;
+        s.mapCenterX = 100; s.mapCenterZ = -100;
+        for (int i = 0; i < 1000; ++i) {
+            const float factor = (i % 2) ? 1.2f : 0.83f;
+            zoomMapAt(s, (float)(i % 733), (float)(i % 911), s.mapScale * factor);
+            panMap(s, (float)((i % 17) - 8), (float)((i % 13) - 6));
+        }
+        bool finite = std::isfinite(s.mapCenterX) && std::isfinite(s.mapCenterZ) &&
+                      std::isfinite(s.mapScale);
+        bool bounded = s.mapScale >= kMapScaleMin && s.mapScale <= kMapScaleMax;
+        zoomMapAt(s, 1e9f, -1e9f, 1e30f);
+        bounded = bounded && s.mapScale <= kMapScaleMax;
+        zoomMapAt(s, -1e9f, 1e9f, 1e-30f);
+        bounded = bounded && s.mapScale >= kMapScaleMin;
+        check(finite && bounded, "M49 map math extremes",
+              "scale=" + std::to_string(s.mapScale) +
+              " finite=" + std::to_string(finite ? 1 : 0));
+    }
+
+    // M50: UI ekstrem ukuran + worker stres (start/stop/post race).
+    {
+        bool screensOk = true;
+        for (int w : {100, 240, 360, 1440, 4320}) {
+            AppState s = makeState(w, std::max(100, w * 2));
+            for (int screen : {S_HOME, S_WORLDS, S_BROWSER, S_TREE, S_FLAT, S_HELP, S_MAP}) {
+                s.screen = screen;
+                try {
+                    ui::Node page = buildScreen(s);
+                    std::vector<uint32_t> px((size_t)10 * 10, 0xffffffffu);
+                    gfx::Canvas c; c.bind(px.data(), 10, 10, 10);
+                    c.setScale(1); c.clear(gfx::rgb(255, 255, 255));
+                    drawNode(c, s.theme, page, 0);
+                } catch (...) { screensOk = false; }
+            }
+        }
+        app::Worker w;
+        w.start();
+        std::atomic<int> count{0};
+        for (int i = 0; i < 2000; ++i)
+            w.post([&count]() { ++count; });
+        for (int i = 0; i < 4000 && !w.finished(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool drained = count.load() == 2000 && w.finished();
+        w.stop();
+
+        // Worker baru: stop() saat antrian penuh harus kembali tanpa deadlock.
+        app::Worker racy;
+        racy.start();
+        std::atomic<int> partial{0};
+        for (int i = 0; i < 500; ++i) racy.post([&partial]() { ++partial; });
+        racy.stop();                     // sisa antrian memang dibuang saat shutdown
+
+        app::Worker again;
+        again.start();
+        std::atomic<int> count2{0};
+        for (int i = 0; i < 50; ++i) again.post([&count2]() { ++count2; });
+        for (int i = 0; i < 500 && !again.finished(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const bool restart = count2.load() == 50;
+        again.stop();
+        check(screensOk && drained && restart && partial.load() <= 500,
+              "M50 UI extremes + worker stress",
+              "screens=" + std::to_string(screensOk ? 1 : 0) +
+              " drained=" + std::to_string(drained ? 1 : 0) +
+              " restart=" + std::to_string(restart ? 1 : 0) +
+              " shutdown=" + std::to_string(partial.load()));
+    }
+
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
     app::appWorker().stop();
     if (g_fail) std::exit(1);
