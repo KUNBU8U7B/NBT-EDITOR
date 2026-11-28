@@ -28,6 +28,12 @@ public class WorldFileProvider extends ContentProvider {
     public static final String PATH = "mcworld";
     public static final String MIME = "application/x-mcworld";
 
+    /** Satu-satunya pembuat Uri; dipakai oleh jembatan Minecraft. */
+    public static Uri uriFor(Context ctx, File file) {
+        return Uri.parse("content://" + AUTHORITY + "/" + PATH + "/" +
+                Uri.encode(file.getName()));
+    }
+
     @Override
     public boolean onCreate() {
         return true;
@@ -65,7 +71,9 @@ public class WorldFileProvider extends ContentProvider {
             c.addRow(new Object[]{f.getName(), f.length()});
             return c;
         } catch (Throwable t) {
-            return null;
+            // Returning null from query() made some consumers treat the Uri as
+            // broken. An empty cursor is a safe answer for an unknown file.
+            return new MatrixCursor(new String[]{"_display_name", "_size"});
         }
     }
 

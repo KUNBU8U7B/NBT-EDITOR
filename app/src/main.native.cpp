@@ -2442,6 +2442,9 @@ struct AppState {
 // ---- screen ids ------------------------------------------------------------
 enum Screen { S_HOME = 0, S_WORLDS, S_BROWSER, S_TREE, S_FLAT, S_HELP, S_MAP };
 
+// Kode status harus sinkron dengan konstanta MC_* di FilePickerActivity.java.
+enum McShareStatus { MC_OK = 0, MC_NOT_INSTALLED = 1, MC_BAD_FILE = 2, MC_CANNOT_OPEN = 3 };
+
 // The app draws edge-to-edge; the status bar occupies the top ~24dp. These
 // layout constants are shared by the app bar and the map viewport geometry.
 constexpr int kTopInset = 24;
@@ -2575,7 +2578,7 @@ void ldbClose() {}
 std::vector<uint8_t> ldbGet(const std::vector<uint8_t>&) { return {}; }
 // Host tests never launch Minecraft; stub the sharing bridge so handleAction
 // remains compilable without the Android platform glue.
-[[maybe_unused]] static bool shareMcWorldWithMinecraft(const std::string&) { return false; }
+[[maybe_unused]] static int shareMcWorldWithMinecraft(const std::string&) { return MC_CANNOT_OPEN; }
 static std::string mcWorldTempDir(const AppState&) { return {}; }
 #if NBT_TESTABLE
 // Test hook: records the last DB write so host tests can verify persistence.
@@ -5396,7 +5399,7 @@ static void startWorldImport(AppState& a, const std::string& src,
 
 // Forward declarations for the private-cache "Open in Minecraft" bridge
 // (definitions live in the platform glue section).
-static bool shareMcWorldWithMinecraft(const std::string& fileName);
+static int shareMcWorldWithMinecraft(const std::string& fileName);
 static std::string mcWorldTempDir(const AppState& a);
 
 inline void handleAction(AppState& a, int act) {
@@ -5661,7 +5664,8 @@ inline void handleAction(AppState& a, int act) {
                     } else {
                         a.pendingShareMcWorld = true;
                         a.pendingShareName = baseName(temp);
-                        pushToast(a, "Compiled world — opening…", a.theme.primary);
+                        // No success toast yet: only the Java bridge knows
+                        // whether Minecraft actually accepted the world.
                     }
                 });
             }
@@ -6904,34 +6908,35 @@ static void initAppActivityClass(ANativeActivity* act) {
 
 // Hand a temporary .mcworld in the app-private cache to Minecraft via the
 // Java FileProvider bridge.  No file is written to the shared Download folder.
-static bool shareMcWorldWithMinecraft(const std::string& fileName) {
+static int shareMcWorldWithMinecraft(const std::string& fileName) {
     ANativeActivity* act = g_plat.activity.load(std::memory_order_acquire);
-    if (!act || !act->vm || fileName.empty()) return false;
+    if (!act || !act->vm || fileName.empty()) return MC_CANNOT_OPEN;
     JNIEnv* env = nullptr;
     bool attached = false;
     jint rc = act->vm->GetEnv((void**)&env, JNI_VERSION_1_6);
     if (rc == JNI_EDETACHED) {
-        if (act->vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
+        if (act->vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return MC_CANNOT_OPEN;
         attached = true;
-    } else if (rc != JNI_OK) return false;
-    bool ok = false;
+    } else if (rc != JNI_OK) return MC_CANNOT_OPEN;
+    int status = MC_CANNOT_OPEN;
     do {
         // Called on the render thread, which already resolves app classes for
         // SAF write-back. Never call this from the bare worker thread.
         jclass cls = g_appActivityClass;   // global ref created on main thread
         if (!cls) break;
         jmethodID m = env->GetStaticMethodID(cls, "openInMinecraft",
-                                             "(Ljava/lang/String;)Z");
+                                             "(Ljava/lang/String;)I");
         if (env->ExceptionCheck()) { env->ExceptionClear(); m = nullptr; }
         if (!m) break;
         jstring jn = env->NewStringUTF(fileName.c_str());
-        ok = env->CallStaticBooleanMethod(cls, m, jn) == JNI_TRUE;
-        if (env->ExceptionCheck()) { env->ExceptionClear(); ok = false; }
+        jint result = env->CallStaticIntMethod(cls, m, jn);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); result = MC_CANNOT_OPEN; }
+        status = (int)result;
         env->DeleteLocalRef(jn);
     } while (false);
     if (env->ExceptionCheck()) env->ExceptionClear();
     if (attached) act->vm->DetachCurrentThread();
-    return ok;
+    return status;
 }
 
 // getCacheDir()/mcworld is the app-private cache; internalDataPath points at
@@ -7420,9 +7425,23 @@ static void androidMain() {
                 shareNow = true;
             }
         }
-        if (shareNow && !shareMcWorldWithMinecraft(shareName)) {
+        if (shareNow) {
+            const int shareStatus = shareMcWorldWithMinecraft(shareName);
             std::lock_guard<std::mutex> lk(g_stateMutex);
-            pushToast(a, "No app found to open .mcworld", a.theme.error);
+            switch (shareStatus) {
+                case MC_OK:
+                    pushToast(a, "World opened in Minecraft", a.theme.success);
+                    break;
+                case MC_NOT_INSTALLED:
+                    pushToast(a, "Minecraft is not installed on this device.", a.theme.error);
+                    break;
+                case MC_BAD_FILE:
+                    pushToast(a, "Could not read the exported .mcworld file", a.theme.error);
+                    break;
+                default:
+                    pushToast(a, "Minecraft cannot open this world file", a.theme.error);
+                    break;
+            }
         }
 
         if (!g_plat.renderReady.load(std::memory_order_acquire)) {

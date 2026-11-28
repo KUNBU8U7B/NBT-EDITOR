@@ -20,8 +20,8 @@ public class MainActivity extends NativeActivity {
     /** Returns true when native code consumed BACK (drawer/dialog/editor/home). */
     public static native boolean onBackPressedNative();
 
-    /** Called from the native worker thread through ANativeActivity.clazz. */
-    public static boolean openInMinecraft(String fileName) {
+    /** Dipanggil dari thread render native. 0 = Minecraft menerima file. */
+    public static int openInMinecraft(String fileName) {
         return FilePickerActivity.openInMinecraft(fileName);
     }
 

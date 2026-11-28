@@ -1,9 +1,11 @@
 package com.nbteditor;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
@@ -62,29 +64,72 @@ public class FilePickerActivity extends Activity {
     private static String sUri = "";
     static Context sContext = null;
 
+    // Status dikirim balik ke native supaya pesan sukses hanya muncul bila
+    // Minecraft benar-benar menerima Intent.
+    public static final int MC_OPEN_OK = 0;
+    public static final int MC_NOT_INSTALLED = 1;
+    public static final int MC_BAD_FILE = 2;
+    public static final int MC_CANNOT_OPEN = 3;
+    public static final String MINECRAFT_PACKAGE = "com.mojang.minecraftpe";
+
     /**
-     * Serahkan file .mcworld sementara (di cache privat) ke Minecraft lewat
-     * ACTION_VIEW + content Uri. Dipanggil dari native setelah zip selesai.
+     * Serahkan file .mcworld sementara (cache privat) ke Minecraft Bedrock.
+     *
+     * Mengikuti implementasi referensi: ACTION_VIEW ditujukan langsung ke
+     * paket com.mojang.minecraftpe (bukan chooser generik), MIME resmi
+     * application/x-mcworld, FLAG_GRANT_READ_URI_PERMISSION, dan kegagalan
+     * dilaporkan balik ke native.
      */
-    public static boolean openInMinecraft(String fileName) {
+    public static int openInMinecraft(String fileName) {
+        Context ctx = sContext;
+        if (ctx == null || fileName == null || fileName.isEmpty()) return MC_BAD_FILE;
         try {
-            Context ctx = sContext;
-            if (ctx == null || fileName == null || fileName.isEmpty()) return false;
             File dir = new File(ctx.getCacheDir(), WorldFileProvider.PATH);
             File file = new File(dir, fileName);
-            if (!file.isFile() || file.length() == 0) return false;
+            if (!file.isFile() || file.length() == 0) return MC_BAD_FILE;
 
-            Uri uri = Uri.parse("content://" + WorldFileProvider.AUTHORITY + "/" +
-                    WorldFileProvider.PATH + "/" + Uri.encode(file.getName()));
+            Uri uri = WorldFileProvider.uriFor(ctx, file);
+
+            // Verifikasi Uricontent yang sama persis akan dibaca MCPE: file harus
+            // terbuka lewat FileProvider dan diawali tanda ZIP "PK".
+            InputStream in = ctx.getContentResolver().openInputStream(uri);
+            if (in == null) return MC_BAD_FILE;
+            byte[] magic = new byte[2];
+            int read;
+            try {
+                read = in.read(magic);
+            } finally {
+                in.close();
+            }
+            if (read < 2 || magic[0] != 'P' || magic[1] != 'K') return MC_BAD_FILE;
+
+            PackageManager pm = ctx.getPackageManager();
+            try {
+                pm.getApplicationInfo(MINECRAFT_PACKAGE, 0);
+            } catch (PackageManager.NameNotFoundException e) {
+                return MC_NOT_INSTALLED;
+            }
+
             Intent view = new Intent(Intent.ACTION_VIEW);
+            view.setPackage(MINECRAFT_PACKAGE);
             view.setDataAndType(uri, WorldFileProvider.MIME);
+            view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            Intent chooser = Intent.createChooser(view, "Open in Minecraft");
-            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(chooser);
-            return true;
+            if (view.resolveActivity(pm) == null) return MC_CANNOT_OPEN;
+
+            // Grant eksplisit juga diberikan: beberapa versi MCPE tidak
+            // menerima grant hanya dari flag Intent saat activity diluncurkan
+            // dengan FLAG_ACTIVITY_NEW_TASK dari konteks aplikasi.
+            ctx.grantUriPermission(MINECRAFT_PACKAGE, uri,
+                                   Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            try {
+                ctx.startActivity(view);
+            } catch (ActivityNotFoundException e) {
+                return MC_NOT_INSTALLED;
+            }
+            return MC_OPEN_OK;
         } catch (Throwable t) {
-            return false;
+            return MC_CANNOT_OPEN;
         }
     }
 
