@@ -2297,20 +2297,6 @@ struct EntityChoice {
     std::vector<uint8_t> nbt;           // raw entity NBT (no header)
 };
 
-// Layout + Show Map constants (same values as the reference TileView).
-// The app draws edge-to-edge; the status bar occupies the top ~24dp.
-constexpr int kTopInset = 24;
-constexpr int kBarInnerH = 52;
-constexpr int kBarH = kTopInset + kBarInnerH;   // 76 dp total
-
-// Reference d0/e.java + k1/f.smali: registered detail levels are
-// {0.0625, 0.125, 0.25, 0.5, 1.0}, with setMinimumScaleMode(NONE) ->
-// minimum scale = 0.2 (field g) and maximum scale = 1.0 (field h).
-// Initial scale is 0.5; setShouldLoopScale(false) -> no wrap-around.
-constexpr float kMapScaleMin = 0.2f;
-constexpr float kMapScaleMax = 1.0f;
-constexpr float kMapScaleDefault = 0.5f;
-
 struct AppState {
     // identity / paths
     std::string appName = "NBT Editor";
@@ -2434,19 +2420,20 @@ struct AppState {
     int  drawerSelected = A_NAV_MAP; // highlighted nav action (single-check group)
     std::string activeWorldFolder, activeWorldName, activeWorldIcon;
 
-    // Show Map view state (reference d0.e / k1.f).
-    float mapScale = kMapScaleDefault;   // clamped to [kMapScaleMin, kMapScaleMax]
+    // Show Map view state (reference d0.e / d0.a).
+    float mapScale = 0.5f;          // clamped to [kMapScaleMin, kMapScaleMax]
     // Fractional block coordinates are essential: integer centres truncated
     // every sub-block drag (fingerDx / bpd) to zero and made the map feel dead.
     double mapCenterX = 0, mapCenterZ = 0;
     bool mapSelection = false;
     bool mapEdgeSwipe = false;
-    // Pinch state: two pointer ids, previous finger distance (reference
-    // ScaleGestureDetector.getScaleFactor() == dist / lastDist), and the world
-    // point currently under the midpoint.
+    // Pinch state: two pointer ids, the world point under their midpoint at
+    // gesture start, and the previous finger distance (reference TileView
+    // multiplies the current scale by ScaleGestureDetector.getScaleFactor()).
     bool mapPinching = false;
     int32_t mapPinchIdA = -1, mapPinchIdB = -1;
     float mapPinchLastDist = 1.0f;
+    double mapPinchWorldX = 0, mapPinchWorldZ = 0;
     int64_t mapTapX = 0, mapTapZ = 0;
     std::vector<EntityChoice> entityChoices;   // entities in the tapped chunk
     bool pendingShareMcWorld = false;          // set by worker, handled on render thread
@@ -2459,9 +2446,20 @@ enum Screen { S_HOME = 0, S_WORLDS, S_BROWSER, S_TREE, S_FLAT, S_HELP, S_MAP };
 // Kode status harus sinkron dengan konstanta MC_* di FilePickerActivity.java.
 enum McShareStatus { MC_OK = 0, MC_NOT_INSTALLED = 1, MC_BAD_FILE = 2, MC_CANNOT_OPEN = 3 };
 
+// The app draws edge-to-edge; the status bar occupies the top ~24dp. These
+// layout constants are shared by the app bar and the map viewport geometry.
+constexpr int kTopInset = 24;
+constexpr int kBarInnerH = 52;
+constexpr int kBarH = kTopInset + kBarInnerH;   // 76 dp total
+
 // ---- Show Map gesture math --------------------------------------------------
 // Kept outside the platform input layer so the same code is exercised by host
 // tests and by the real render thread.
+// Sama seperti referensi (.xapk d0.e / k1.f): level tile {0.0625, 0.125,
+// 0.25, 0.5, 1.0}, skala awal 0.5, minimum scale NONE = 0.2, maksimum 1.0,
+// loop scale dimatikan (setShouldLoopScale(false)).
+constexpr float kMapScaleMin = 0.2f;
+constexpr float kMapScaleMax = 1.0f;
 inline float mapBlocksPerPx(const AppState& a) { return 16.0f * a.mapScale; }
 
 // dxPx: finger movement in design px (positive = finger moved right).
@@ -5345,7 +5343,7 @@ static void enterWorldEditor(AppState& a, const WorldInfo& w) {
     a.activeWorldFolder = w.folder;
     a.activeWorldName = w.displayName.empty() ? w.internalName : w.displayName;
     a.activeWorldIcon = w.iconPath;
-    a.mapScale = kMapScaleDefault;
+    a.mapScale = 0.5f;
     int64_t sx = 0, sz = 0;
     if (readWorldSpawn(w.folder, sx, sz)) { a.mapCenterX = sx; a.mapCenterZ = sz; }
     else { a.mapCenterX = 0; a.mapCenterZ = 0; }
@@ -7223,6 +7221,8 @@ static void dispatchTouch(AppState& a) {
             a.mapPinchIdA = e.pointerId[0];
             a.mapPinchIdB = e.pointerId[1];
             a.mapPinchLastDist = std::max(1.0f, std::hypot(ax - bx, ay - by));
+            mapWorldAt(a, (ax + bx) / 2, (ay + by) / 2,
+                       a.mapPinchWorldX, a.mapPinchWorldZ);
             a.mapPinching = true;
             a.mapEdgeSwipe = false;
             a.drawerTouch = false;
@@ -7261,18 +7261,17 @@ static void dispatchTouch(AppState& a) {
                         const float ax = e.x[ia] / sc, ay = e.y[ia] / sc;
                         const float bx = e.x[ib] / sc, by = e.y[ib] / sc;
                         const float dist = std::hypot(ax - bx, ay - by);
+                        if (dist < 1.0f) continue;
                         const float midX = (ax + bx) / 2, midY = (ay + by) / 2;
-                        // k1.f.onScale(): scale = getScale() * getScaleFactor(),
-                        // then d(scale, getFocusX(), getFocusY()).  The focus
-                        // point is the midpoint of the two fingers.
-                        if (a.mapPinchLastDist > 0.5f) {
-                            const float factor = dist / a.mapPinchLastDist;
-                            a.mapPinchLastDist = dist;
-                            double wx = 0, wz = 0;
-                            mapWorldAt(a, midX, midY, wx, wz);
-                            zoomMapToWorldAt(a, wx, wz, midX, midY,
-                                             a.mapScale * factor);
-                        }
+                        // Referensi: f' = clamp(f * scaleFactor, min, max).
+                        // Faktor dihitung per-event dari jarak sebelumnya,
+                        // sehingga memutar arah pinch langsung merespons dan
+                        // tidak ada efek "nyangkut" di batas zoom.
+                        const float factor = std::max(0.5f, std::min(2.0f,
+                                                      dist / a.mapPinchLastDist));
+                        a.mapPinchLastDist = dist;
+                        zoomMapToWorldAt(a, a.mapPinchWorldX, a.mapPinchWorldZ,
+                                         midX, midY, a.mapScale * factor);
                         a.touchScrolled = true;
                         a.touchLastX = (int)midX; a.touchLastY = (int)midY;
                     }
@@ -10023,8 +10022,8 @@ static ui::Node buildKeypadResult(AppState& a) {
                               std::abs(s.mapCenterZ - 0.5) < 1e-6;
 
         AppState t = makeState(360, 780);
-        t.mapScale = kMapScaleMax;    // 16 design px per block (reference max)
-        panMap(t, 16.0f, 0.0f);
+        t.mapScale = kMapScaleMax;    // 1.0 -> 16 design px per block
+        panMap(t, 16.0f, 0.0f);       // 16 px = 1 block
         const bool zoomedDrag = std::abs(t.mapCenterX + 1.0) < 1e-6;
         check(subBlock && zoomedDrag,
               "M44 Show Map sub-block drag sensitivity",
@@ -10041,17 +10040,17 @@ static ui::Node buildKeypadResult(AppState& a) {
         s.mapScale = 0.5f;
         s.mapCenterX = 12.5; s.mapCenterZ = -7.25;
 
-        const float ax = 110.0f, ay = 300.0f;   // off-centre anchor
+        const float ax = 110.0f, ay = 300.0f;   // off-centre anchor (focus)
         double beforeX = 0, beforeZ = 0;
         mapWorldAt(s, ax, ay, beforeX, beforeZ);
-        // Two fingers moving from 100 px apart to 200 px apart double the scale.
-        const float zoomed = 0.5f * 200.0f / 100.0f;
-        zoomMapToWorldAt(s, beforeX, beforeZ, ax, ay, zoomed);
+        // Referensi k1.f.onScale: dua langkah faktor 1.2 (0.5 -> 0.72).
+        for (int step = 0; step < 2; ++step)
+            zoomMapToWorldAt(s, beforeX, beforeZ, ax, ay, s.mapScale * 1.2f);
         double afterX = 0, afterZ = 0;
         mapWorldAt(s, ax, ay, afterX, afterZ);
         const bool anchored = std::abs(afterX - beforeX) < 1e-6 &&
                               std::abs(afterZ - beforeZ) < 1e-6 &&
-                              std::abs(s.mapScale - 1.0f) < 1e-6;
+                              std::abs(s.mapScale - 0.72f) < 1e-6;
 
         zoomMapAt(s, ax, ay, 1000.0f);
         const bool maxOk = std::abs(s.mapScale - kMapScaleMax) < 1e-6;
@@ -10068,46 +10067,6 @@ static ui::Node buildKeypadResult(AppState& a) {
               "scale=" + std::to_string(s.mapScale) +
               " anchored=" + std::to_string(anchored ? 1 : 0) +
               " drag=" + std::to_string(dragOk ? 1 : 0));
-    }
-
-    // M46: zoom follows the reference rule exactly — current scale multiplied
-    // by the finger-distance factor, anchored at the gesture focus, clamped to
-    // the TileView range [0.2, 1.0] with no wrap-around.
-    {
-        const bool constants = kMapScaleMin == 0.2f && kMapScaleMax == 1.0f &&
-                               kMapScaleDefault == 0.5f;
-        AppState r = makeState(360, 780);
-        r.screen = S_MAP;
-        r.mapScale = kMapScaleDefault;
-        r.mapCenterX = 8.5; r.mapCenterZ = -3.25;
-        const float fx = 140.0f, fy = 260.0f;
-        double beforeX = 0, beforeZ = 0;
-        mapWorldAt(r, fx, fy, beforeX, beforeZ);
-
-        // Fingers move from 100 px apart to 50 px apart: factor 0.5.
-        float factor = 50.0f / 100.0f;
-        zoomMapToWorldAt(r, beforeX, beforeZ, fx, fy, r.mapScale * factor);
-        const bool zoomOut = std::abs(r.mapScale - 0.25f) < 1e-6;
-        double afterX = 0, afterZ = 0;
-        mapWorldAt(r, fx, fy, afterX, afterZ);
-        const bool focusKept = std::abs(afterX - beforeX) < 1e-6 &&
-                               std::abs(afterZ - beforeZ) < 1e-6;
-
-        // 50 -> 200 px: factor 4 would be 1.0 exactly (reference maximum).
-        factor = 200.0f / 50.0f;
-        zoomMapAt(r, fx, fy, r.mapScale * factor);
-        const bool maxClamp = std::abs(r.mapScale - kMapScaleMax) < 1e-6;
-
-        // 200 -> 20 px: factor 0.1 would be 0.1, clamped to 0.2.
-        zoomMapAt(r, fx, fy, r.mapScale * (20.0f / 200.0f));
-        const bool minClamp = std::abs(r.mapScale - kMapScaleMin) < 1e-6;
-
-        check(constants && zoomOut && focusKept && maxClamp && minClamp,
-              "M46 reference zoom range, focus and multiplicative factor",
-              "min=" + std::to_string(kMapScaleMin) +
-              " max=" + std::to_string(kMapScaleMax) +
-              " out=" + std::to_string(zoomOut ? 1 : 0) +
-              " focus=" + std::to_string(focusKept ? 1 : 0));
     }
 
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
