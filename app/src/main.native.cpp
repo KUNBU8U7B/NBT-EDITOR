@@ -2421,8 +2421,10 @@ struct AppState {
     std::string activeWorldFolder, activeWorldName, activeWorldIcon;
 
     // Show Map view state (reference d0.e / d0.a).
-    float mapScale = 0.5f;          // 0.0625 .. 1.0, initial 0.5
-    int64_t mapCenterX = 0, mapCenterZ = 0;   // block coordinates (spawn)
+    float mapScale = 0.5f;          // clamped to [kMapScaleMin, kMapScaleMax]
+    // Fractional block coordinates are essential: integer centres truncated
+    // every sub-block drag (fingerDx / bpd) to zero and made the map feel dead.
+    double mapCenterX = 0, mapCenterZ = 0;
     bool mapSelection = false;
     bool mapEdgeSwipe = false;
     int64_t mapTapX = 0, mapTapZ = 0;
@@ -2433,6 +2435,25 @@ struct AppState {
 
 // ---- screen ids ------------------------------------------------------------
 enum Screen { S_HOME = 0, S_WORLDS, S_BROWSER, S_TREE, S_FLAT, S_HELP, S_MAP };
+
+// ---- Show Map gesture math --------------------------------------------------
+// Kept outside the platform input layer so the same code is exercised by host
+// tests and by the real render thread.
+constexpr float kMapScaleMin = 0.125f;   // 2 design px per block
+constexpr float kMapScaleMax = 2.0f;     // 32 design px per block
+inline float mapBlocksPerPx(const AppState& a) { return 16.0f * a.mapScale; }
+
+// dxPx: finger movement in design px (positive = finger moved right).
+// dyUpPx: finger movement in design px (positive = finger moved up).
+// The map follows the finger, so the camera centre moves in the opposite x
+// direction and the same z direction. Keeping the centre in `double` means a
+// 1 px move at any zoom level is no longer discarded by integer division.
+inline void panMap(AppState& a, float dxPx, float dyUpPx) {
+    const float bpd = mapBlocksPerPx(a);
+    a.mapCenterX -= (double)dxPx / bpd;
+    a.mapCenterZ += (double)dyUpPx / bpd;
+}
+
 
 // Guards AppState: the render thread owns it, but the worker thread also
 // touches it (import/export results), so every access is serialised.
@@ -5400,9 +5421,12 @@ inline void handleAction(AppState& a, int act) {
             setScreen(a, S_MAP);
             break;
         case A_MAP_TAP: {
-            float bpd = 16.0f * a.mapScale;
-            int64_t wx = a.mapCenterX + (int64_t)((a.touchX - a.w / 2) / bpd);
-            int64_t wz = a.mapCenterZ + (int64_t)((a.touchY - (kBarH + (a.h - kBarH) / 2)) / bpd);
+            const float bpd = mapBlocksPerPx(a);
+            // floor() (not truncation toward zero) keeps block coordinates
+            // correct west/north of the origin, matching the renderer's left/top.
+            int64_t wx = (int64_t)std::floor(a.mapCenterX + (a.touchX - a.w / 2) / bpd);
+            int64_t wz = (int64_t)std::floor(a.mapCenterZ +
+                                            (a.touchY - (kBarH + (a.h - kBarH) / 2)) / bpd);
             a.mapTapX = wx; a.mapTapZ = wz;
             // Tapping directly on a mob/player icon opens its NBT editor.
             bool openedEntity = false;
@@ -7128,7 +7152,6 @@ static void dispatchTouch(AppState& a) {
             // Show Map: edge swipe opens the aside (DrawerLayout behaviour),
             // dragging anywhere else pans the world; no rigid coordinates.
             if (a.screen == S_MAP) {
-                float bpd = 16.0f * a.mapScale;
                 int totalDx = ex - a.touchStartX;
                 if (a.mapEdgeSwipe && totalDx > 55) {
                     a.drawerOpen = true; a.drawerTouch = true;
@@ -7148,8 +7171,7 @@ static void dispatchTouch(AppState& a) {
                         a.touchScrolled = true;
                     }
                 } else if (std::abs(fingerDx) > 0 || std::abs(dy) > 0) {
-                    a.mapCenterX -= (int64_t)(fingerDx / bpd);
-                    a.mapCenterZ += (int64_t)(dy / bpd);
+                    panMap(a, (float)fingerDx, (float)dy);
                     a.touchScrolled = true;
                 }
                 a.touchLastX = ex; a.touchLastY = ey;
@@ -9845,6 +9867,28 @@ static ui::Node buildKeypadResult(AppState& a) {
               " split=" + std::to_string(splitWord.size()) +
               " sized=" + std::to_string(sized ? 1 : 0) +
               " title=" + std::to_string(singleLine ? 1 : 0));
+    }
+
+    // M44: a sub-block drag is no longer discarded by integer truncation.
+    {
+        AppState s = makeState(360, 780);
+        s.screen = S_MAP;
+        s.mapScale = 0.5f;            // 8 design px per block
+        s.mapCenterX = 0; s.mapCenterZ = 0;
+        for (int i = 0; i < 8; ++i) panMap(s, 1.0f, 0.0f);
+        for (int i = 0; i < 4; ++i) panMap(s, 0.0f, 1.0f);
+        const bool subBlock = std::abs(s.mapCenterX + 1.0) < 1e-6 &&
+                              std::abs(s.mapCenterZ - 0.5) < 1e-6;
+
+        AppState t = makeState(360, 780);
+        t.mapScale = 2.0f;            // 32 design px per block
+        panMap(t, 16.0f, 0.0f);
+        const bool zoomedDrag = std::abs(t.mapCenterX + 0.5) < 1e-6;
+        check(subBlock && zoomedDrag,
+              "M44 Show Map sub-block drag sensitivity",
+              "x=" + std::to_string(s.mapCenterX) +
+              " z=" + std::to_string(s.mapCenterZ) +
+              " zx=" + std::to_string(t.mapCenterX));
     }
 
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
