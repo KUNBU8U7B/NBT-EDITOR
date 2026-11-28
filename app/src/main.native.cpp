@@ -1587,6 +1587,7 @@ struct Node {
     int  action = 0;             // tap action id (0 = none)
     int  actionLong = 0;         // long-press action id
     int  index = -1;             // list row index (generic payload)
+    int  depth = 0;              // hierarchy depth for TreeRow indentation
     int64_t user = 0;            // screen-specific payload
     std::vector<Node> kids;
 };
@@ -1634,6 +1635,7 @@ inline Node treeRow(Rect r, const std::string& key, const std::string& summary, 
     Node n; n.kind = Kind::TreeRow; n.rect = r; n.text = key; n.text2 = summary; n.accent = accent;
     n.expanded = hasChildren ? expanded : false;
     n.selected = selected; n.index = index; n.user = hasChildren ? 1 : 0;
+    n.depth = 0;
     return n;
 }
 inline Node mapView(Rect r) {
@@ -2205,7 +2207,7 @@ enum Act {
     A_TREE_TAP, A_TREE_LONG, A_TREE_ADD, A_TREE_SAVE,
     A_TREE_SAVE_AS, A_TREE_DELETE, A_TREE_PASTE,
     A_TREE_UNDO, A_TREE_REDO, A_TREE_SEARCH, A_TREE_SEARCH_CLEAR,
-    A_TREE_MOVE_ROOT, A_TREE_UP,
+    A_TREE_MOVE_ROOT, A_TREE_UP, A_TREE_MORE,
     A_VALUE_KIND, A_VALUE_SAVE, A_VALUE_CANCEL, A_TREE_ADD_DONE,
     // dialogs
     A_DIALOG_POS, A_DIALOG_NEG, A_DIALOG_NEU, A_BLOCK,
@@ -2239,11 +2241,14 @@ struct FlatLayer { std::string block; int64_t count = 1; };
 // one element stored directly inside an array payload.  Array elements are
 // deliberately not fake arena nodes: bytes/longs remain the canonical NBT
 // representation and the serializer continues to read only those payloads.
-enum class TreeEntryKind { Node, ArrayElement };
+enum class TreeEntryKind { Node, ArrayElement, MoreElements };
 struct TreeEntry {
     TreeEntryKind kind = TreeEntryKind::Node;
     uint32_t nodeIndex = 0;       // child node, or owning array for an element
     size_t elementIndex = 0;      // index inside bytes/longs
+    int depth = 0;                // indentation level from the document root
+    uint32_t parent = 0;          // owning compound/list/array node
+    uint64_t key = 0;             // stable path hash used for expand/collapse
 };
 
 struct EditorState {
@@ -2256,8 +2261,16 @@ struct EditorState {
     std::vector<uint8_t> dbKey;       // raw LevelDB key when dbBacked
     bool pickedFile = false;          // opened via SAF; save back to its Uri
     // navigation: index-path into the arena; we navigate by indices, not copies
-    std::vector<uint32_t> pathIdx;    // current compound/list/array index
+    std::vector<uint32_t> pathIdx;    // focus anchor (root during normal tree browsing)
     std::vector<uint64_t> openSet;    // expanded node keys (path hash)
+    // Hierarchical tree: the container that receives Add/Paste, derived from
+    // the selected row (not from `pathIdx`, which no longer changes on tap).
+    uint32_t addTarget = 0;
+    bool addTargetSet = false;
+    // Timestamp per expanded node, used for a short reveal animation.
+    std::unordered_map<uint64_t, int64_t> expandAt;
+    // Jumlah elemen array yang ditampilkan per node (dapat ditambah bertahap).
+    std::unordered_map<uint64_t, size_t> arrayLimit;
     std::string filter;
     std::vector<std::pair<std::string, uint32_t>> searchHits;
     int selected = -1;                // index inside current listing
@@ -2561,6 +2574,7 @@ inline uint64_t hashPath(const std::vector<uint32_t>& p) {
     for (uint32_t v : p) { h ^= v; h *= 1099511628211ull; }
     return h;
 }
+std::vector<uint32_t> indexPathTo(const AppState& a, uint32_t target);
 inline bool nodeOpen(const AppState& a, const std::vector<uint32_t>& p) {
     uint64_t h = hashPath(p);
     for (auto v : a.ed.openSet) if (v == h) return true;
@@ -3247,42 +3261,117 @@ inline bool writeArrayElement(nbt::Node& n, size_t index, int64_t value) {
     return false;
 }
 
+inline bool isExpanded(const AppState& a, uint64_t key) {
+    for (uint64_t v : a.ed.openSet) if (v == key) return true;
+    return false;
+}
+inline void setExpanded(AppState& a, uint64_t key, bool open, int64_t nowMs) {
+    if (open) {
+        if (!isExpanded(a, key)) a.ed.openSet.push_back(key);
+        a.ed.expandAt[key] = nowMs;
+    } else {
+        a.ed.openSet.erase(std::remove(a.ed.openSet.begin(), a.ed.openSet.end(), key),
+                           a.ed.openSet.end());
+        a.ed.expandAt.erase(key);
+    }
+}
+inline bool isExpandable(nbt::Type t) {
+    return nbt::isContainer(t) || nbt::isArray(t);
+}
+inline void growArrayPage(AppState& a, uint64_t key) {
+    size_t& limit = a.ed.arrayLimit[key];
+    if (limit < 2000) limit = 2000;      // halaman pertama sudah ditampilkan
+    limit += 2000;
+}
+
+// Satu tampilan hierarkis: seluruh node yang ter-expand di-flatten dari root.
+// Tidak ada lagi "scene" per Compound/List — pathIdx hanya dipakai sebagai
+// anchor fokus (dan kompatibilitas pemanggil lama), bukan sebagai halaman.
 std::vector<TreeEntry> visibleTreeItems(const AppState& a) {
     std::vector<TreeEntry> out;
-    if (a.ed.pathIdx.empty()) return out;
-    uint32_t cur = a.ed.pathIdx.back();
-    if (cur >= a.ed.doc.arena.size()) return out;
-    const nbt::Node& n = a.ed.doc.arena[cur];
+    const auto& arena = a.ed.doc.arena;
+    if (arena.empty()) return out;
+    const uint32_t root = a.ed.doc.root;
+    if (root >= arena.size()) return out;
+
+    std::vector<uint64_t> expanded = a.ed.openSet;
+    // Caller lama (breadcrumb / tes) yang men-set pathIdx lebih dari root
+    // tetap melihat cabang tersebut terbuka tanpa perlu mengubah pathIdx.
+    for (size_t i = 1; i < a.ed.pathIdx.size(); ++i) {
+        const uint32_t idx = a.ed.pathIdx[i];
+        if (idx < arena.size()) {
+            const uint64_t k = hashPath(indexPathTo(a, idx));
+            if (!isExpanded(a, k)) expanded.push_back(k);
+        }
+    }
+    const auto open = [&](uint64_t k) {
+        for (uint64_t v : expanded) if (v == k) return true;
+        return false;
+    };
+
+    std::vector<uint32_t> path{root};
     if (!a.ed.filter.empty()) {
-        // Search mode flattens named arena nodes in parent->child order.
-        // Array elements are unnamed and therefore are not search hits.
-        std::vector<uint32_t> path{cur};
-        std::function<void(uint32_t)> rec = [&](uint32_t idx) {
-            path.push_back(idx);
-            if (a.ed.doc.arena[idx].name.find(a.ed.filter) != std::string::npos)
-                out.push_back({TreeEntryKind::Node, idx, 0});
-            for (uint32_t k : a.ed.doc.arena[idx].kids) rec(k);
-            path.pop_back();
+        // Pencarian menampilkan node bernama di seluruh kedalaman, tetap
+        // dengan depth/parent yang benar agar editing menyasar node asli.
+        std::function<void(uint32_t, int)> rec = [&](uint32_t idx, int depth) {
+            const nbt::Node& n = arena[idx];
+            if (idx != root && n.name.find(a.ed.filter) != std::string::npos)
+                out.push_back({TreeEntryKind::Node, idx, 0, depth,
+                               path.size() >= 2 ? path[path.size() - 2] : root,
+                               hashPath(path)});
+            for (uint32_t k : n.kids) {
+                if (k >= arena.size()) continue;
+                path.push_back(k);
+                rec(k, depth + 1);
+                path.pop_back();
+            }
         };
-        // Search descendants only; including `cur` made the first result the
-        // current node and tapping it duplicated the breadcrumb path.
-        for (uint32_t k : n.kids) rec(k);
+        for (uint32_t k : arena[root].kids) {
+            if (k >= arena.size()) continue;
+            path.push_back(k);
+            rec(k, 0);
+            path.pop_back();
+        }
         return out;
     }
-    if (nbt::isArray(n.type)) {
-        size_t count = arrayElementCount(n);
-        out.reserve(count);
-        for (size_t i = 0; i < count; ++i)
-            out.push_back({TreeEntryKind::ArrayElement, cur, i});
-        return out;
-    }
-    for (uint32_t k : n.kids)
-        out.push_back({TreeEntryKind::Node, k, 0});
+
+    std::function<void(uint32_t, int)> walk = [&](uint32_t idx, int depth) {
+        const nbt::Node& n = arena[idx];
+        const uint64_t selfKey = hashPath(path);
+        if (nbt::isArray(n.type)) {
+            const size_t count = arrayElementCount(n);
+            // Batasi baris yang dibuat per-array agar file dengan array jutaan
+            // elemen tidak menghabiskan memori. "Show more" menambah 2000.
+            constexpr size_t kArrayPage = 2000;
+            size_t limit = kArrayPage;
+            auto found = a.ed.arrayLimit.find(selfKey);
+            if (found != a.ed.arrayLimit.end()) limit = found->second;
+            const size_t shown = std::min(count, limit);
+            out.reserve(out.size() + shown + 1);
+            for (size_t i = 0; i < shown; ++i) {
+                out.push_back({TreeEntryKind::ArrayElement, idx, i, depth, idx,
+                               selfKey ^ (uint64_t)(i + 1) * 0x9e3779b97f4a7c15ULL});
+            }
+            if (shown < count)
+                out.push_back({TreeEntryKind::MoreElements, idx, shown, depth, idx, selfKey});
+            return;
+        }
+        for (uint32_t k : n.kids) {
+            if (k >= arena.size()) continue;
+            const nbt::Node& child = arena[k];
+            path.push_back(k);
+            const uint64_t key = hashPath(path);
+            out.push_back({TreeEntryKind::Node, k, 0, depth, idx, key});
+            if (isExpandable(child.type) && open(key)) walk(k, depth + 1);
+            path.pop_back();
+        }
+    };
+    walk(root, 0);
     return out;
 }
 
 // path (indices) from document root to a node, used by navigation & undo
-std::vector<uint32_t> indexPathTo(AppState& a, uint32_t target) {
+std::vector<uint32_t> indexPathTo(const AppState& a, uint32_t target) {
     std::vector<uint32_t> path{a.ed.doc.root};
     if (target == a.ed.doc.root) return path;
     std::function<bool(uint32_t)> rec = [&](uint32_t idx) -> bool {
@@ -3627,10 +3716,22 @@ ui::Node buildTree(AppState& a) {
     crumbs.border = th.outline;
     crumbs.borderW = 1;
 
+    // Breadcrumb mengikuti seleksi saat pengguna menjelajah di satu tampilan;
+    // pathIdx dipakai bila pemanggil lama men-setnya secara eksplisit.
+    std::vector<uint32_t> crumbPath = a.ed.pathIdx;
+    if (crumbPath.size() <= 1 && a.ed.selected >= 0) {
+        const auto selEntries = visibleTreeItems(a);
+        if (a.ed.selected < (int)selEntries.size()) {
+            const TreeEntry& se = selEntries[a.ed.selected];
+            if (se.kind == TreeEntryKind::Node && se.nodeIndex < d.arena.size())
+                crumbPath = indexPathTo(a, se.nodeIndex);
+        }
+    }
+
     std::vector<std::string> labels;
     std::vector<int> widths;
-    for (size_t k = 0; k < a.ed.pathIdx.size(); ++k) {
-        uint32_t idx = a.ed.pathIdx[k];
+    for (size_t k = 0; k < crumbPath.size(); ++k) {
+        uint32_t idx = crumbPath[k];
         std::string label = (k == 0) ? "root"
                                      : (d.arena[idx].name.empty() ? "<unnamed>" : d.arena[idx].name);
         labels.push_back(label);
@@ -3652,8 +3753,8 @@ ui::Node buildTree(AppState& a) {
         contentWidth += (int)filterText.size() * gfx::kGlyphAdv + 8;
     }
 
-    bool pathChanged = (a.breadcrumbPath != a.ed.pathIdx);
-    a.breadcrumbPath = a.ed.pathIdx;
+    bool pathChanged = (a.breadcrumbPath != crumbPath);
+    a.breadcrumbPath = crumbPath;
     a.breadcrumbContentWidth = contentWidth;
     a.breadcrumbViewportWidth = crumbRect.w;
     if (pathChanged) {
@@ -3723,6 +3824,17 @@ ui::Node buildTree(AppState& a) {
     int rowY = y - a.scrollY;
     for (size_t k = 0; k < entries.size(); ++k) {
         const TreeEntry& entry = entries[k];
+        if (entry.kind == TreeEntryKind::MoreElements) {
+            ui::Node more = ui::button({kPad + 8 + entry.depth * 14, rowY,
+                                        a.w - 2 * kPad - 16, kRowH - 4},
+                "Show more elements (" + std::to_string(entry.elementIndex) + " shown)",
+                th.surface, th.onSurfaceMuted, A_TREE_MORE, 6);
+            more.index = (int)k;
+            more.border = th.outline; more.borderW = 1;
+            rows.push_back(more);
+            rowY += kRowH + 4;
+            continue;
+        }
         std::string key;
         std::string summary;
         gfx::Color accent;
@@ -3740,18 +3852,34 @@ ui::Node buildTree(AppState& a) {
         } else {
             const nbt::Node& n = d.arena[entry.nodeIndex];
             key = n.name.empty() ? "<unnamed>" : n.name;
-            summary = valueSummary(d, entry.nodeIndex);
+            summary = nbt::isContainer(n.type) || nbt::isArray(n.type)
+                ? std::string(nbt::typeName(n.type)) + " · " +
+                  std::to_string(nbt::isArray(n.type) ? arrayElementCount(n) : n.kids.size()) +
+                  " children"
+                : valueSummary(d, entry.nodeIndex);
             rowType = n.type;
             accent = typeColor(th, n.type);
-            hasKids = !n.kids.empty();
-            std::vector<uint32_t> path = indexPathTo(a, entry.nodeIndex);
-            open = nodeOpen(a, path);
+            hasKids = isExpandable(n.type) &&
+                      (nbt::isArray(n.type) ? arrayElementCount(n) > 0 : !n.kids.empty());
+            open = isExpanded(a, entry.key);
         }
         ui::Node row = ui::treeRow({kPad, rowY, a.w - 2 * kPad, kRowH},
             key, summary, accent, hasKids, open, (int)k == a.ed.selected, (int)k);
         row.id = entry.kind == TreeEntryKind::ArrayElement ? "array_element" : "tree_node";
+        row.depth = entry.depth;
         row.value = typeGlyph(rowType);
         row.imagePath = typeIconPath(rowType);
+        // Reveal baru: konten baris memudar masuk selama ~120 ms setelah expand.
+        auto anim = a.ed.expandAt.find(entry.parent);
+        if (anim != a.ed.expandAt.end() && entry.depth > 0) {
+            const int64_t age = a.nowMs - anim->second;
+            if (age >= 0 && age < 120) {
+                const int alpha = 60 + (int)(195 * age / 120);
+                row.fg = gfx::rgba(row.fg.r, row.fg.g, row.fg.b, alpha);
+                row.accent = gfx::rgba(row.accent.r, row.accent.g, row.accent.b, alpha);
+                row.bg = gfx::blendOpaque(row.bg, surfOf(a), alpha);
+            }
+        }
         // Resolve the selection tint against the row surface.  The software
         // framebuffer is opaque; leaving alpha in this fill made the selected
         // row render as solid green and dropped the value below safe contrast.
@@ -4279,13 +4407,20 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
         case ui::Kind::TreeRow: {
             c.roundRect(r, 6, n.bg);
             if (n.selected) c.stroke(r, th.primary, 2);
-            // expander
-            int tx = r.x + 8;
+            // Hierarki: indentasi tetap per-level + garis panduan tipis.
+            const int indent = std::max(0, n.depth) * 14;
+            for (int level = 1; level <= n.depth; ++level) {
+                const int gx = r.x + 8 + (level - 1) * 14 + 6;
+                c.fill({gx, r.y + 4, 1, r.h - 8}, gfx::rgba(th.outline.r, th.outline.g,
+                                                            th.outline.b, 90));
+            }
+            int tx = r.x + 8 + indent;
             if (n.user) {
-                c.text(tx, r.y + (r.h - gfx::kGlyphH) / 2, n.expanded ? "-" : "+", th.onSurfaceMuted);
-                tx += 16;
+                c.text(tx, r.y + (r.h - gfx::kGlyphH) / 2,
+                       n.expanded ? "-" : "+", th.primary, 1, true);
+                tx += 18;
             } else {
-                tx += 16;
+                tx += 18;
             }
             // Type icon tile (reference: 32dp nbt_* drawable + 12dp gap)
             const int iconSize = 32;
@@ -4788,6 +4923,8 @@ void openKeypad(AppState& a, const std::string& target, bool numeric, const std:
     a.keypadBuf = initial;
     if (target == "flatThickness") a.flatDraft = initial;
     a.keypadShift = false;
+    // Semua pemanggil kini otomatis membuka keyboard perangkat.
+    beginNativeTextInput(a);
 }
 
 // Opens the on-screen keypad for whatever text field is active.
@@ -5214,9 +5351,28 @@ void commitValue(AppState& a) {
     pushToast(a, wasArrayElement ? "Element updated" : "Value updated", a.theme.success);
 }
 
-// Create a new child inside the current compound, or an element in a list.
+// Container yang menjadi sasaran Add/Paste: node yang dipilih bila ia
+// Compound/List/array, induknya bila scalar, root bila tidak ada seleksi.
+uint32_t treeTarget(const AppState& a) {
+    const auto& arena = a.ed.doc.arena;
+    const auto entries = visibleTreeItems(a);
+    if (a.ed.selected >= 0 && a.ed.selected < (int)entries.size()) {
+        const TreeEntry& e = entries[a.ed.selected];
+        if (e.kind == TreeEntryKind::ArrayElement) return e.nodeIndex;
+        if (e.kind == TreeEntryKind::Node && e.nodeIndex < arena.size() &&
+            isExpandable(arena[e.nodeIndex].type)) return e.nodeIndex;
+        if (e.kind == TreeEntryKind::Node) return e.parent;
+    }
+    if (!a.ed.pathIdx.empty() && a.ed.pathIdx.back() < arena.size())
+        return a.ed.pathIdx.back();
+    return a.ed.doc.root;
+}
+
+// Create a new child inside the selected container (or its parent).
 void commitAdd(AppState& a) {
-    uint32_t cur = a.ed.pathIdx.empty() ? a.ed.doc.root : a.ed.pathIdx.back();
+    uint32_t cur = a.ed.addTargetSet ? a.ed.addTarget : treeTarget(a);
+    if (cur >= a.ed.doc.arena.size()) cur = treeTarget(a);
+    a.ed.addTargetSet = false;
     if (cur >= a.ed.doc.arena.size()) {
         a.addError = "The current tag no longer exists.";
         pushToast(a, a.addError, a.theme.error);
@@ -5918,20 +6074,16 @@ inline void handleAction(AppState& a, int act) {
                 openArrayElementEditor(a, entry.nodeIndex, entry.elementIndex);
                 break;
             }
+            if (entry.kind == TreeEntryKind::MoreElements) {
+                growArrayPage(a, entry.key);
+                break;
+            }
             uint32_t idx = entry.nodeIndex;
             const nbt::Node& n = a.ed.doc.arena[idx];
-            if (nbt::isContainer(n.type)) {
-                a.ed.pathIdx.push_back(idx);
-                a.scrollY = 0;
-                // auto-expand inside search results
-                if (!a.ed.filter.empty()) {
-                    std::vector<uint32_t> p = indexPathTo(a, idx);
-                    uint64_t h = hashPath(p);
-                    bool present = false;
-                    for (auto v : a.ed.openSet) if (v == h) present = true;
-                    if (!present) a.ed.openSet.push_back(h);
-                }
-                rebuildTreeListing(a);
+            if (isExpandable(n.type)) {
+                // Satu tampilan hierarkis: expand/collapse di tempat. Tidak
+                // mengganti scene, tidak mereset scroll, tidak menyentuh edit.
+                setExpanded(a, entry.key, !isExpanded(a, entry.key), a.nowMs);
             } else if (nbt::isScalar(n.type)) {
                 openValueEditor(a, idx);
             }
@@ -5949,9 +6101,12 @@ inline void handleAction(AppState& a, int act) {
                 optionType = nbt::typeName(arrayElementType(owner.type));
             } else {
                 const nbt::Node& n = a.ed.doc.arena[entry.nodeIndex];
-                bool removable = (a.ed.pathIdx.size() >= 2);
+                const bool removable = true;   // semua baris di bawah root adalah anak
                 if (nbt::isScalar(n.type)) options.push_back("Edit");
-                if (a.ed.doc.arena[a.ed.pathIdx.back()].type == nbt::Type::Compound)
+                if (isExpandable(n.type))
+                    options.push_back(isExpanded(a, entry.key) ? "Collapse" : "Expand");
+                if (entry.parent < a.ed.doc.arena.size() &&
+                    a.ed.doc.arena[entry.parent].type == nbt::Type::Compound)
                     options.push_back("Rename");
                 options.push_back("Copy");
                 if (removable) options.push_back("Remove");
@@ -5987,6 +6142,10 @@ inline void handleAction(AppState& a, int act) {
                     openArrayElementEditor(a, entry.nodeIndex, entry.elementIndex);
                 else
                     openValueEditor(a, entry.nodeIndex);
+            } else if (choice == "Expand" && entry.kind == TreeEntryKind::Node) {
+                setExpanded(a, entry.key, true, a.nowMs);
+            } else if (choice == "Collapse" && entry.kind == TreeEntryKind::Node) {
+                setExpanded(a, entry.key, false, a.nowMs);
             } else if (choice == "Rename" && entry.kind == TreeEntryKind::Node) {
                 a.renameOpen = true;
                 a.renameIdx = entry.nodeIndex;
@@ -6007,6 +6166,14 @@ inline void handleAction(AppState& a, int act) {
         case A_HOME_CONFIRM:
             goHome(a);
             break;
+        case A_TREE_MORE: {
+            // Muat 2000 elemen array berikutnya tanpa mengubah scroll.
+            auto entries = visibleTreeItems(a);
+            if (a.ed.selected >= 0 && a.ed.selected < (int)entries.size()) {
+                const TreeEntry& e = entries[a.ed.selected];
+                if (e.kind == TreeEntryKind::MoreElements) growArrayPage(a, e.key);
+            }
+            break; }
         case A_TREE_UP:
             if (a.ed.pathIdx.size() > 1) a.ed.pathIdx.pop_back();
             else back(a);
@@ -6014,10 +6181,24 @@ inline void handleAction(AppState& a, int act) {
             break;
         case A_BREADCRUMB_TAP: {
             int depth = a.ed.selected;
-            if (depth >= 0 && depth < (int)a.ed.pathIdx.size()) {
-                a.ed.pathIdx.resize((size_t)depth + 1);
-                a.scrollY = 0;
-                rebuildTreeListing(a);
+            if (depth >= 0 && depth < (int)a.breadcrumbPath.size()) {
+                const uint32_t focus = a.breadcrumbPath[depth];
+                a.ed.pathIdx = {a.ed.doc.root};
+                if (depth > 0) {
+                    a.ed.pathIdx.push_back(focus);       // auto-expand cabang ini
+                    const auto entries = visibleTreeItems(a);
+                    for (int k = 0; k < (int)entries.size(); ++k) {
+                        if (entries[k].kind == TreeEntryKind::Node &&
+                            entries[k].nodeIndex == focus) {
+                            a.ed.selected = k;
+                            const int top = kBarH + 86 + k * (kRowH + 4);
+                            a.scrollY = std::max(0, top - kBarH - 100);
+                            break;
+                        }
+                    }
+                } else {
+                    a.scrollY = 0;
+                }
             }
             break; }
         case A_TREE_MOVE_ROOT:
@@ -6043,6 +6224,8 @@ inline void handleAction(AppState& a, int act) {
             setScreen(a, S_BROWSER);
             break;
         case A_TREE_ADD:
+            a.ed.addTarget = treeTarget(a);       // simpan sebelum seleksi dihapus dialog
+            a.ed.addTargetSet = true;
             a.addOpen = true;
             a.addName.clear();
             a.addError.clear();
@@ -6050,7 +6233,7 @@ inline void handleAction(AppState& a, int act) {
             a.valueTypeToAdd = nbt::Type::Byte;
             if (a.ed.pathIdx.empty()) break;
             {
-                uint32_t cur = a.ed.pathIdx.back();
+                uint32_t cur = a.ed.addTarget;
                 if (cur >= a.ed.doc.arena.size()) break;
                 const nbt::Node& n = a.ed.doc.arena[cur];
                 if (nbt::isList(n.type)) {
@@ -6085,7 +6268,7 @@ inline void handleAction(AppState& a, int act) {
                 break;
             }
             {
-                uint32_t cur = a.ed.pathIdx.back();
+                uint32_t cur = treeTarget(a);
                 if (cur >= a.ed.doc.arena.size() ||
                     a.ed.doc.arena[cur].type != nbt::Type::Compound) {
                     pushToast(a, "Paste works into compounds", a.theme.error);
@@ -6218,7 +6401,6 @@ inline void handleAction(AppState& a, int act) {
                 a.keypadTarget = "flatThickness";
                 openKeypad(a, "flatThickness", true,
                            std::to_string(a.flatLayers[a.ed.selected].count));
-                beginNativeTextInput(a);
             }
             break;
         case A_FLAT_CREATE: {
@@ -9278,10 +9460,13 @@ static ui::Node buildKeypadResult(AppState& a) {
             uint32_t idx = findNamedIndex(s.ed.doc, c.name);
             s.ed.pathIdx = {s.ed.doc.root, idx};
             auto entries = visibleTreeItems(s);
-            if (entries.size() != c.values.size()) { ok = false; continue; }
-            for (size_t i = 0; i < entries.size(); ++i) {
-                if (entries[i].kind != TreeEntryKind::ArrayElement ||
-                    entries[i].nodeIndex != idx || entries[i].elementIndex != i) ok = false;
+            std::vector<TreeEntry> elements;
+            for (const auto& e : entries)
+                if (e.kind == TreeEntryKind::ArrayElement && e.nodeIndex == idx)
+                    elements.push_back(e);
+            if (elements.size() != c.values.size()) { ok = false; continue; }
+            for (size_t i = 0; i < elements.size(); ++i) {
+                if (elements[i].elementIndex != i) ok = false;
             }
             ui::Node page = buildScreen(s);
             std::vector<const ui::Node*> elementRows;
@@ -10453,6 +10638,286 @@ static ui::Node buildKeypadResult(AppState& a) {
         check(mapped && used, "M51 NBT type PNG icons",
               "mapped=" + std::to_string(mapped ? 1 : 0) +
               " tree=" + std::to_string(used ? 1 : 0));
+    }
+
+    // M52: satu tampilan hierarkis — beberapa cabang terbuka, child langsung
+    // di bawah parent, indentasi, dan tidak ada pergantian pathIdx/scene.
+    {
+        AppState s = makeState(360, 780);
+        s.screen = S_TREE;
+        s.ed = EditorState{};
+        s.ed.doc = newRootCompound();
+        s.ed.pathIdx = {s.ed.doc.root};
+        auto& arena = s.ed.doc.arena;
+        auto put = [&](uint32_t parent, nbt::Node n) -> uint32_t {
+            uint32_t idx = (uint32_t)arena.size();
+            arena.push_back(std::move(n));
+            arena[parent].kids.push_back(idx);
+            return idx;
+        };
+        nbt::Node nm; nm.type = nbt::Type::String; nm.name = "LevelName"; nm.s = "My World";
+        put(s.ed.doc.root, nm);
+        nbt::Node player; player.type = nbt::Type::Compound; player.name = "Player";
+        uint32_t pl = put(s.ed.doc.root, player);
+        nbt::Node pos; pos.type = nbt::Type::List; pos.name = "Pos";
+        pos.elemType = nbt::Type::Double;
+        uint32_t posIdx = put(pl, pos);
+        for (int i = 0; i < 3; ++i) {
+            nbt::Node e; e.type = nbt::Type::Double; e.d = 120.5 + i;
+            put(posIdx, e);
+        }
+        nbt::Node inv; inv.type = nbt::Type::List; inv.name = "Inventory";
+        inv.elemType = nbt::Type::Compound;
+        uint32_t invIdx = put(pl, inv);
+        for (int i = 0; i < 2; ++i) {
+            nbt::Node c; c.type = nbt::Type::Compound;
+            uint32_t ci = put(invIdx, c);
+            nbt::Node id; id.type = nbt::Type::String; id.name = "id";
+            id.s = i ? "diamond" : "stick";
+            put(ci, id);
+        }
+        nbt::Node dim; dim.type = nbt::Type::Int; dim.name = "Dimension"; dim.i = 0;
+        put(pl, dim);
+        nbt::Node ld; ld.type = nbt::Type::Compound; ld.name = "LevelData";
+        uint32_t ldIdx = put(s.ed.doc.root, ld);
+        nbt::Node gt; gt.type = nbt::Type::Int; gt.name = "GameType"; gt.i = 1;
+        uint32_t gtIdx = put(ldIdx, gt);
+        nbt::Node another; another.type = nbt::Type::Compound; another.name = "AnotherCompound";
+        put(s.ed.doc.root, another);
+
+        auto entries0 = visibleTreeItems(s);
+        bool rootOnly = entries0.size() == 4;
+        for (const auto& e : entries0) if (e.depth != 0 || e.parent != s.ed.doc.root) rootOnly = false;
+
+        // Buka dua cabang sekaligus lewat path dispatch yang sebenarnya.
+        ui::Node page = buildScreen(s);
+        std::function<const ui::Node*(const ui::Node&, const std::string&)> findRow =
+            [&](const ui::Node& n, const std::string& label) -> const ui::Node* {
+            if (n.kind == ui::Kind::TreeRow && n.text == label) return &n;
+            for (const auto& k : n.kids) if (const ui::Node* r = findRow(k, label)) return r;
+            return nullptr;
+        };
+        const ui::Node* playerRow = findRow(page, "Player");
+        const ui::Node* ldRow = findRow(page, "LevelData");
+        s.scrollY = 77;
+        bool tapped = false;
+        if (playerRow && ldRow) {
+            const ui::Node* hit = nullptr;
+            tapped = ui::hitTestInteractive(page, playerRow->rect.x + playerRow->rect.w / 2,
+                                            playerRow->rect.y + playerRow->rect.h / 2, hit);
+            if (hit) dispatchHit(s, *hit, false);
+            ui::Node page2 = buildScreen(s);
+            const ui::Node* ld2 = findRow(page2, "LevelData");
+            hit = nullptr;
+            if (ld2 && ui::hitTestInteractive(page2, ld2->rect.x + ld2->rect.w / 2,
+                                              ld2->rect.y + ld2->rect.h / 2, hit))
+                dispatchHit(s, *hit, false);
+        }
+        auto entries = visibleTreeItems(s);
+        bool bothOpen = false, ordered = true, depths = false;
+        int plAt = -1, ldAt = -1;
+        for (int i = 0; i < (int)entries.size(); ++i) {
+            const auto& e = entries[i];
+            if (e.kind != TreeEntryKind::Node) continue;
+            if (e.nodeIndex == pl) { plAt = i; if (e.depth != 0) depths = true; }
+            if (e.nodeIndex == ldIdx) ldAt = i;
+            if (e.nodeIndex == posIdx) {
+                if (e.depth != 1 || e.parent != pl) depths = true;
+                if (plAt >= 0 && i != plAt + 1) ordered = false;
+            }
+            if (e.nodeIndex == invIdx) { if (e.depth != 1 || e.parent != pl) depths = true; }
+            if (e.nodeIndex == gtIdx) { if (e.depth != 1 || e.parent != ldIdx) depths = true; }
+        }
+        bothOpen = plAt >= 0 && ldAt >= 0 && entries.size() > 4 &&
+                   std::any_of(entries.begin(), entries.end(), [&](const TreeEntry& e) {
+                       return e.nodeIndex == gtIdx; });
+        //まだ閉じていない: True bila children langsung mengikuti parent.
+        bool noScene = s.ed.pathIdx.size() == 1 && s.scrollY == 77;
+
+        // Edit child tanpa keluar tree; status dirty & expand tetap terjaga.
+        s.ed.dirty = true;
+        uint32_t dimIdx = 0;
+        for (uint32_t k : arena[pl].kids)
+            if (arena[k].name == "Dimension") dimIdx = k;
+        openValueEditor(s, dimIdx);
+        s.valueText = "7";
+        commitValue(s);
+        const bool edited = arena[dimIdx].i == 7 && s.ed.dirty &&
+                            s.ed.pathIdx.size() == 1;
+
+        // Collapse via tap: scroll tidak berubah, edit tidak hilang.
+        // (scroll diset 0 agar baris Player berada di dalam viewport saat tap)
+        s.scrollY = 0;
+        ui::Node page3 = buildScreen(s);
+        const ui::Node* playerRow3 = findRow(page3, "Player");
+        const ui::Node* hit3 = nullptr;
+        const bool tapped3 = playerRow3 && ui::hitTestInteractive(page3,
+                playerRow3->rect.x + playerRow3->rect.w / 2,
+                playerRow3->rect.y + playerRow3->rect.h / 2, hit3);
+        if (tapped3 && hit3) dispatchHit(s, *hit3, false);
+        const bool collapsed = tapped3 && arena[dimIdx].i == 7 && s.ed.dirty &&
+                        s.scrollY == 0 && s.ed.pathIdx.size() == 1 &&
+                        !isExpanded(s, hashPath(indexPathTo(s, pl)));
+        check(rootOnly && tapped && bothOpen && ordered && !depths && noScene &&
+              edited && collapsed,
+              "M52 hierarchical tree: multi-expand, order, depth, in-place edit",
+              "root=" + std::to_string(rootOnly ? 1 : 0) +
+              " open=" + std::to_string(bothOpen ? 1 : 0) +
+              " ordered=" + std::to_string(ordered ? 1 : 0) +
+              " depth=" + std::to_string(depths ? 1 : 0) +
+              " edit=" + std::to_string(edited ? 1 : 0) +
+              " collapse=" + std::to_string(collapsed ? 1 : 0) +
+              " tap=" + std::to_string(tapped3 ? 1 : 0) +
+              " scroll=" + std::to_string(s.scrollY) +
+              " stillOpen=" + std::to_string(isExpanded(s, hashPath(indexPathTo(s, pl))) ? 1 : 0));
+    }
+
+    // M53: Compound di dalam List, List di dalam Compound, kedalaman bertingkat,
+    // dan paging array besar tanpa memuat seluruh elemen sekaligus.
+    {
+        AppState s = makeState(360, 780);
+        s.screen = S_TREE;
+        s.ed = EditorState{};
+        s.ed.doc = newRootCompound();
+        s.ed.pathIdx = {s.ed.doc.root};
+        auto& arena = s.ed.doc.arena;
+        auto put = [&](uint32_t parent, nbt::Node n) -> uint32_t {
+            uint32_t idx = (uint32_t)arena.size();
+            arena.push_back(std::move(n));
+            arena[parent].kids.push_back(idx);
+            return idx;
+        };
+        nbt::Node outer; outer.type = nbt::Type::Compound; outer.name = "Outer";
+        uint32_t o = put(s.ed.doc.root, outer);
+        nbt::Node list; list.type = nbt::Type::List; list.name = "InnerList";
+        list.elemType = nbt::Type::Compound;
+        uint32_t li = put(o, list);
+        nbt::Node cc; cc.type = nbt::Type::Compound;
+        uint32_t ci = put(li, cc);
+        nbt::Node deep; deep.type = nbt::Type::List; deep.name = "DeepList";
+        deep.elemType = nbt::Type::Int;
+        uint32_t di = put(ci, deep);
+        for (int i = 0; i < 4; ++i) { nbt::Node e; e.type = nbt::Type::Int; e.i = i; put(di, e); }
+        uint32_t rootKey = 0;
+        for (uint32_t k : arena[s.ed.doc.root].kids) if (arena[k].name == "Outer") rootKey = k;
+        setExpanded(s, hashPath(indexPathTo(s, rootKey)), true, 0);
+        setExpanded(s, hashPath(indexPathTo(s, li)), true, 0);
+        setExpanded(s, hashPath(indexPathTo(s, ci)), true, 0);
+        setExpanded(s, hashPath(indexPathTo(s, di)), true, 0);
+        auto entries = visibleTreeItems(s);
+        bool deepOk = false;
+        int maxDepth = 0, elementCount = 0;
+        for (const auto& e : entries) {
+            maxDepth = std::max(maxDepth, e.depth);
+            if (e.kind == TreeEntryKind::Node && e.parent == di) ++elementCount;
+        }
+        deepOk = maxDepth >= 4 && elementCount == 4 &&
+                 std::any_of(entries.begin(), entries.end(), [&](const TreeEntry& e) {
+                     return e.kind == TreeEntryKind::Node && e.nodeIndex == ci && e.depth == 2; });
+
+        // Array 2500 elemen: 2000 baris + "Show more", lalu tambah halaman.
+        AppState b = makeState(360, 780);
+        b.screen = S_TREE;
+        b.ed = EditorState{};
+        b.ed.doc = newRootCompound();
+        b.ed.pathIdx = {b.ed.doc.root};
+        nbt::Node big; big.type = nbt::Type::IntArray; big.name = "big";
+        uint32_t bi = (uint32_t)b.ed.doc.arena.size();
+        b.ed.doc.arena.push_back(std::move(big));
+        b.ed.doc.arena[b.ed.doc.root].kids.push_back(bi);
+        for (int i = 0; i < 2500; ++i) b.ed.doc.arena[bi].longs.push_back(i);
+        setExpanded(b, hashPath(indexPathTo(b, bi)), true, 0);
+        auto page1 = visibleTreeItems(b);
+        size_t elems1 = 0, more1 = 0;
+        for (const auto& e : page1) {
+            if (e.kind == TreeEntryKind::ArrayElement) ++elems1;
+            if (e.kind == TreeEntryKind::MoreElements) ++more1;
+        }
+        b.ed.selected = (int)page1.size() - 1;
+        handleAction(b, A_TREE_MORE);
+        auto page2 = visibleTreeItems(b);
+        size_t elems2 = 0, more2 = 0;
+        for (const auto& e : page2) {
+            if (e.kind == TreeEntryKind::ArrayElement) ++elems2;
+            if (e.kind == TreeEntryKind::MoreElements) ++more2;
+        }
+        const bool paged = elems1 == 2000 && more1 == 1 && elems2 == 2500 && more2 == 0;
+        check(deepOk && paged,
+              "M53 nested compound/list depth + array paging",
+              "depth=" + std::to_string(maxDepth) +
+              " elem=" + std::to_string(elementCount) +
+              " page=" + std::to_string(elems1) + "/" + std::to_string(elems2) +
+              " selected=" + std::to_string(b.ed.selected) +
+              " limits=" + std::to_string(b.ed.arrayLimit.size()));
+    }
+
+    // M54: Add/Paste/Remove menyasar node yang benar pada tampilan hierarkis.
+    {
+        AppState s = makeState(360, 780);
+        s.screen = S_TREE;
+        s.ed = EditorState{};
+        s.ed.doc = newRootCompound();
+        s.ed.pathIdx = {s.ed.doc.root};
+        auto& arena = s.ed.doc.arena;
+        auto put = [&](uint32_t parent, nbt::Node n) -> uint32_t {
+            uint32_t idx = (uint32_t)arena.size();
+            arena.push_back(std::move(n));
+            arena[parent].kids.push_back(idx);
+            return idx;
+        };
+        nbt::Node a; a.type = nbt::Type::Compound; a.name = "A";
+        uint32_t ai = put(s.ed.doc.root, a);
+        nbt::Node x; x.type = nbt::Type::Int; x.name = "x"; x.i = 1;
+        put(ai, x);
+        nbt::Node b; b.type = nbt::Type::Int; b.name = "B"; b.i = 2;
+        uint32_t bi = put(s.ed.doc.root, b);
+        setExpanded(s, hashPath(indexPathTo(s, ai)), true, 0);
+
+        auto entries = visibleTreeItems(s);
+        auto rowIndex = [&](uint32_t node) -> int {
+            for (int i = 0; i < (int)entries.size(); ++i)
+                if (entries[i].kind == TreeEntryKind::Node && entries[i].nodeIndex == node)
+                    return i;
+            return -1;
+        };
+        // Tambah ke dalam compound yang dipilih (bukan root).
+        s.ed.selected = rowIndex(ai);
+        handleAction(s, A_TREE_ADD);
+        s.addName = "insideA";
+        s.valueTypeToAdd = nbt::Type::String;
+        handleAction(s, A_TREE_ADD_DONE);
+        uint32_t added = 0;
+        for (uint32_t k : arena[ai].kids)
+            if (arena[k].name == "insideA") added = k;
+        bool addIntoSelected = added != 0 && arena[added].type == nbt::Type::String;
+
+        // Tambah ke root bila scalar yang dipilih.
+        entries = visibleTreeItems(s);
+        s.ed.selected = rowIndex(bi);
+        handleAction(s, A_TREE_ADD);
+        s.addName = "atRoot";
+        s.valueTypeToAdd = nbt::Type::Byte;
+        handleAction(s, A_TREE_ADD_DONE);
+        bool addIntoParent = false;
+        for (uint32_t k : arena[s.ed.doc.root].kids)
+            if (arena[k].name == "atRoot") addIntoParent = true;
+
+        // Hapus child dari parent yang tepat.
+        entries = visibleTreeItems(s);
+        s.ed.selected = -1;
+        for (int i = 0; i < (int)entries.size(); ++i)
+            if (entries[i].kind == TreeEntryKind::Node &&
+                entries[i].nodeIndex == added) s.ed.selected = i;
+        openDeleteConfirmation(s, entries[s.ed.selected]);
+        handleAction(s, A_DIALOG_POS);
+        bool removed = true;
+        for (uint32_t k : arena[ai].kids) if (k == added) removed = false;
+
+        check(addIntoSelected && addIntoParent && removed,
+              "M54 add/remove target follows the selected hierarchy node",
+              "add=" + std::to_string(addIntoSelected ? 1 : 0) +
+              " root=" + std::to_string(addIntoParent ? 1 : 0) +
+              " remove=" + std::to_string(removed ? 1 : 0));
     }
 
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);

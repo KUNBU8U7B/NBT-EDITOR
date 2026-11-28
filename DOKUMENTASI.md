@@ -9992,6 +9992,34 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 23. Tree Editor hierarkis satu tampilan (patch 1.7.21–1.7.22)
+
+Permintaan: navigasi Compound/List tidak boleh membuka scene baru; pakai **Hierarchical Tree View** seperti Blocktopograph.
+
+#### 23.1 Audit & akar penyebab
+- `visibleTreeItems()` hanya mengembalikan `kids` dari **`a.ed.pathIdx.back()`**.
+- `A_TREE_TAP` pada container melakukan **`a.ed.pathIdx.push_back(idx)` + `scrollY = 0` + `rebuildTreeListing()`**; `A_TREE_UP`/breadcrumb berfungsi sebagai navigator halaman. Itulah sebabnya setiap Compound/List terasa membuka scene baru.
+- `openSet` sebenarnya sudah ada (hash path), tetapi hanya dipakai untuk auto-expand hasil pencarian, bukan untuk tree utama.
+
+#### 23.2 Implementasi bertahap
+1. **Model**: `TreeEntry` ditambah `depth`, `parent`, `key` (hash path stabil). `EditorState` ditambah `addTarget`/`addTargetSet`, `expandAt` (waktu reveal), `arrayLimit` (paging array).
+2. **Flatten hierarkis**: `visibleTreeItems()` kini DFS dari **root**, memasukkan anak tepat di bawah parent bila `key` ada di `openSet`. `pathIdx` tidak lagi berubah saat tap; tetap dipertahankan sebagai anchor fokus/kompatibilitas (caller lama yang men-set `pathIdx` otomatis melihat cabang itu terbuka).
+3. **Interaksi**: tap container = toggle expand/collapse di tempat (scroll & edit tidak tersentuh); tap scalar = dialog edit; tap elemen array = editor elemen. Long-press menambah opsi Expand/Collapse. Breadcrumb kini mengikuti **rute seleksi** di tree, tap crumb fokus ke node itu tanpa ganti scene.
+4. **Editing**: Add/Paste/Copy/Remove menyasar `treeTarget()` — container yang dipilih, atau induknya bila scalar — bukan `pathIdx.back()`. Status `dirty`, `openSet`, dan scroll dipertahankan.
+5. **Rendering**: `ui::Node.depth` baru; TreeRow menggambar indentasi 14 dp/level + garis panduan, expander `+`/`-`, dan ringkasan `TAG_List · N children` untuk container. Baris baru memudar masuk ~120 ms. Ikon tipe PNG tetap dipakai.
+6. **Performa**: array besar dibatasi 2000 baris per halaman dengan baris **"Show more elements"** (`A_TREE_MORE` / `growArrayPage`), mencegah alokasi jutaan node saat file berisi array besar.
+
+Perbaikan terkait: `openKeypad()` kini otomatis membuka IME — sebelumnya tombol **Find/Search** dan rename masih membuka flag keypad tanpa keyboard perangkat (bug sisa §22).
+
+#### 23.3 Pengujian
+- Host: **64/64 + 89/89** lulus dengan ASan/UBSan. Tes baru:
+  - **M52** — beberapa cabang terbuka sekaligus, urutan child langsung di bawah parent, depth/parent benar, tap asli toggle collapse, scroll 77 dp tidak berubah, edit child (`Dimension=7`) tetap ada dan `dirty` terjaga, `pathIdx` tetap root.
+  - **M53** — Compound→List→Compound→List→elemen (depth 4), plus array 2500 elemen: 2000 baris + "Show more", lalu 2500 baris tanpa "Show more".
+  - **M54** — Add ke compound terpilih, Add ke root saat scalar terpilih, Remove child dari parent yang tepat.
+  - Tes lama M22–M29 tetap lulus lewat mekanisme auto-expand `pathIdx`.
+- Perangkat emulator API 37: root tree menampilkan `Armor`, `Attributes`, `EnderChestInventory` dengan `TAG_List · N ...`; tap `Armor` menampilkan 5 child `TAG_Comp...` tepat di bawahnya dengan indentasi + expander; tap child menampilkan child `Count` di level berikutnya; breadcrumb `root > Armor > <unnamed> > Damage`; dialog edit `TAG_Short` muncul **di atas tree** dengan judul file tetap `~local_player` (tidak pindah scene). Stres 15× expand/collapse + scroll + tap: pid stabil, tanpa ANR/FATAL/tombstone.
+- Versi: **v1.7.22 (code 43)**. Sesuai kebijakan user, **belum** naik ke 1.8.0.
+
 ### 22. Edit nilai memakai keyboard perangkat + nilai multi-baris wrap (patch 1.7.19–1.7.20)
 
 Permintaan: "untuk edit nilai di nbt editor untuk keyboard pakai bawaan device aja jadi gak perlu buat tampilan keyboard lagi dan untuk nilai yang beluber pakai wrap text agar masih nyaman untuk di edit".
