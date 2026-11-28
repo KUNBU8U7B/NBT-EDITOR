@@ -9940,6 +9940,58 @@ AndroidX (appcompat, material3, cardview, recyclerview, drawerlayout, constraint
 > - Status bar: `kTopInset=24dp` ditambahkan ke `kBarH` (52→76dp) dan semua kontrol app bar + header drawer di-shift, sehingga judul tidak bertabrakan dengan jam/baterai.
 > - Verifikasi emulator v1.3.0: tap world → Options; Edit → peta tanpa aside; swipe horizontal `850→350` mengubah koordinat `(-16,32)` → `(0,32)`; swipe tepi kiri `150→620` memunculkan aside grup; 75/75 tes host lulus.
 
+### 18. Audit & perbaikan empat masalah (patch 1.7.11–1.7.15)
+
+Permintaan: periksa dan perbaiki (1) teks tidak wrap, (2) sensitivitas drag Show Map rendah, (3) map tidak bisa zoom, (4) Open in Minecraft gagal ke MCPE. Pengerjaan berurutan FASE 1–7; setiap fase di-checkpoint dengan commit lokal (tanpa push).
+
+#### 18.1 FASE 1 — Audit (akar penyebab)
+
+1. **Teks**: helper `gfx::wrapText()` memang ada, tetapi **`ui::textBlock()` tidak pernah dipakai** — semua teks informatif panas (empty state Home/Worlds/Browser) memakai `ui::text()` satu baris yang di-clip ke rect tetap. Dialog memakai `wrapText()` kedua yang duplikat (hanya memecah spasi, mengabaikan newline dan kata terlalu panjang). Tidak ada penghitung tinggi baris bersama.
+2. **Drag peta**: `AppState::mapCenterX/Z` bertipe `int64_t` dan tiap event move melakukan `(int64_t)(fingerDx / bpd)`. Pada zoom awal `bpd = 8 px/block`, semua pergerakan < 8 px per event dibuang (truncation) → peta terasa mati dan meloncat.
+3. **Zoom**: **`PendingEvent` hanya menyimpan pointer ke-0** dan `AMOTION_EVENT_ACTION_POINTER_DOWN/UP` tidak di-set ke flag apa pun ⇒ jari kedua tidak pernah terlihat. Tidak ada kode skala sama sekali; `mapScale` hanya konstanta 0.5.
+4. **Open in Minecraft**: implementasi memakai `Intent.createChooser()` generik **tanpa `setPackage("com.mojang.minecraftpe")`**. Berdasarkan smali referensi `androidx/activity/f.smali`, aplikasi referensi menargetkan paket MCPE langsung, MIME `application/x-mcworld`, `FLAG_GRANT_READ_URI_PERMISSION`, dan menangani `ActivityNotFoundException`. Selain itu toast sukses ("Compiled world — opening…") ditampilkan oleh worker **sebelum** Java melaporkan hasil, dan pada API 30+ Minecraft tidak terlihat oleh `PackageManager` tanpa deklarasi `<queries>`.
+
+#### 18.2 FASE 2 — Text wrapping (v1.7.11)
+- Satu algoritma `gfx::wrapText()` dipakai ulang oleh dialog (adapter tipis menggantikan implementasi duplikat); menambah `wrappedLineCount()` / `wrappedTextHeight()` sebagai sumber tinggi bersama.
+- `\r` diabaikan dalam pengukuran dan rendering (CRLF tidak lagi jadi '?').
+- `ui::textBlock()` dipakai untuk empty state Home/Worlds/Browser dengan tinggi dari jumlah baris; toast dan progress message juga multi-baris dengan tinggi dinamis. Judul, tombol, dan field satu baris sengaja **tidak** di-wrap.
+- Tes: **64/64 + 78/78** host test lulus (M43 baru). Screenshot emulator menampilkan "No worlds yet — import a .mcworld or create a" + "flat world." pada dua baris.
+
+#### 18.3 FASE 3 — Sensitivitas Show Map (v1.7.12)
+- `mapCenterX/Z` diubah ke `double` sehingga fraksi blok tidak hilang; `panMap()` diekstrak sebagai fungsi murni yang dapat diuji host.
+- Tap peta memakai `std::floor()` agar koordinat blok di sebelah barat/utara titik 0 benar.
+- Tes: **64/64 + 79/79** lulus (M44: delapan pergerakan 1 px = 1 blok pada `bpd=8`; drag 16 px pada `bpd=32` = 0,5 blok).
+
+#### 18.4 FASE 4 — Pinch zoom (v1.7.13)
+- `PendingEvent` kini membawa hingga 2 pointer (id + x/y), ACTION_POINTER_DOWN/UP, dan `changedId`; `looperInputCallback` memakai `AMotionEvent_getPointerId/getX/getY` per pointer.
+- Helper murni `mapWorldAt()`, `zoomMapToWorldAt()`, `zoomMapAt()`: world point di bawah midpoint jari tetap terkunci saat skala berubah (zoom berpusat di antara jari), batas `kMapScaleMin = 0.125x` / `kMapScaleMax = 2.0x`.
+- Drag satu jari tetap berfungsi; setelah satu jari diangkat, gesture dilanjutkan dari jari tersisa tanpa loncatan. Pinch menandai `touchScrolled` sehingga tidak memicu tap.
+- Tes: **64/64 + 80/80** lulus (M45: anchor, batas min/max, drag pasca-zoom). Build NDK gagal sekali karena `std::min(int, size_t)` (API `getPointerCount` mengembalikan `size_t` di NDK 30) — diperbaiki dengan cast eksplisit.
+- **Keterbatasan pengujian nyata:** emulator yang tersedia tidak mengizinkan injeksi multi-touch (`input motionevent` hanya satu pointer; `sendevent` ditolak karena shell bukan root) dan tidak ada perangkat fisik yang terhubung saat fase ini. Pinch belum diverifikasi dengan jari sungguhan; logika sudah diuji di host dan tidak ada perubahan pada jalur drag satu jari yang sudah terverifikasi.
+
+#### 18.5 FASE 5 — Open in Minecraft ke MCPE (v1.7.14–1.7.15)
+Perubahan:
+- `FilePickerActivity.openInMinecraft()` kini mengembalikan **kode status** (`MC_OPEN_OK`, `MC_NOT_INSTALLED`, `MC_BAD_FILE`, `MC_CANNOT_OPEN`); JNI bridge memakai `(Ljava/lang/String;)I`. Toast sukses hanya muncul setelah bridge melaporkan `MC_OK`.
+- Intent: `ACTION_VIEW` + **`setPackage("com.mojang.minecraftpe")`** + `setDataAndType(uri, "application/x-mcworld")` + `NEW_TASK` + `GRANT_READ_URI_PERMISSION`, **tanpa chooser** — mengikuti smali referensi. Grant eksplisit `grantUriPermission()` juga diberikan.
+- Sebelum meluncurkan, aplikasi membaca **Uri content yang sama** melalui FileProvider dan memeriksa magic ZIP "PK" → file rusak tidak dilaporkan berhasil.
+- `WorldFileProvider`: `uriFor()` terpusat; `query()` mengembalikan cursor kosong (bukan `null`) bila file tidak ditemukan.
+- **Manifest**: menambah `<queries>` untuk `com.mojang.minecraftpe` dan MIME `application/x-mcworld`. Ini bug nyata API 30+: tanpa deklarasi ini `getApplicationInfo()` melempar `NameNotFoundException` walau MCPE terpasang, sehingga status "not installed" salah. File tetap hanya di `getCacheDir()/mcworld/` — tidak ada file baru di `/sdcard/Download`.
+
+**Verifikasi nyata di emulator API 37 (v1.7.15):**
+- Tanpa MCPE: muncul **"Minecraft is not installed on this device."**, tidak ada status sukses palsu. ✅
+- Dengan aplikasi stand-in berpaket `com.mojang.minecraftpe` + intent-filter `application/x-mcworld`: stand-in mencatat
+  `received action=android.intent.action.VIEW type=application/x-mcworld uri=content://com.nbteditor.fileprovider/mcworld/H-S.mcworld` dan `readable=true bytes=2` (magic PK), lalu aplikasi menampilkan **"World opened in Minecraft"**. ✅
+- Tidak ada `.mcworld` baru di `/sdcard/Download`. ✅
+- **Batas verifikasi:** Minecraft Bedrock asli tidak terpasang/terhubung, jadi *import aktual ke dalam MCPE* belum bisa dibuktikan; yang terverifikasi adalah pengiriman Intent, resolusi paket, izin baca Uri, dan structur ZIP yang dibaca penerima. Stand-in dihapus setelah pengujian.
+
+#### 18.6 FASE 6 — Regresi
+- Host test akhir: **64/64 + 80/80** (M43 wrapping, M44 drag, M45 zoom + seluruh test lama).
+- Emulator: empty state ter-wrap dua baris; Show Map render dan drag mengubah peta tanpa tombstone/ANR; drawer grup terbuka; BACK menutup drawer lalu kembali ke peta; opsi world → Open in Minecraft bekerja pada kedua jalur (ada/tidak ada MCPE).
+- Build: `bash scripts/build_apk_host.sh` sukses, `out/NBTEditor.apk` v1.7.15 (code 36), `classes.dex` mengandung `com.mojang.minecraftpe` dan `application/x-mcworld`.
+
+#### 18.7 FASE 7 — Checkpoint
+Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
+
 ### 17. Kompatibilitas perangkat Infinix / OEM (patch 1.7.9–1.7.10)
 Saat dipasang di **Infinix X6528B (Android 13, arm64-v8a)** aplikasi langsung crash dengan `java.lang.NoClassDefFoundError: Class not found using the boot class loader` tepat setelah log native `NBT Editor native app started`.
 
