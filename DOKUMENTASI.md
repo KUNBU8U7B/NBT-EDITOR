@@ -9964,7 +9964,7 @@ Permintaan: periksa dan perbaiki (1) teks tidak wrap, (2) sensitivitas drag Show
 
 #### 18.4 FASE 4 — Pinch zoom (v1.7.13)
 - `PendingEvent` kini membawa hingga 2 pointer (id + x/y), ACTION_POINTER_DOWN/UP, dan `changedId`; `looperInputCallback` memakai `AMotionEvent_getPointerId/getX/getY` per pointer.
-- Helper murni `mapWorldAt()`, `zoomMapToWorldAt()`, `zoomMapAt()`: world point di bawah midpoint jari tetap terkunci saat skala berubah (zoom berpusat di antara jari), batas `kMapScaleMin = 0.125x` / `kMapScaleMax = 2.0x`.
+- Helper murni `mapWorldAt()`, `zoomMapToWorldAt()`, `zoomMapAt()`: world point di bawah midpoint jari tetap terkunci saat skala berubah (zoom berpusat di antara jari). Batas awal 0,125x–2,0x kemudian **diselaraskan dengan referensi** pada v1.7.16 (lihat §19).
 - Drag satu jari tetap berfungsi; setelah satu jari diangkat, gesture dilanjutkan dari jari tersisa tanpa loncatan. Pinch menandai `touchScrolled` sehingga tidak memicu tap.
 - Tes: **64/64 + 80/80** lulus (M45: anchor, batas min/max, drag pasca-zoom). Build NDK gagal sekali karena `std::min(int, size_t)` (API `getPointerCount` mengembalikan `size_t` di NDK 30) — diperbaiki dengan cast eksplisit.
 - **Keterbatasan pengujian nyata:** emulator yang tersedia tidak mengizinkan injeksi multi-touch (`input motionevent` hanya satu pointer; `sendevent` ditolak karena shell bukan root) dan tidak ada perangkat fisik yang terhubung saat fase ini. Pinch belum diverifikasi dengan jari sungguhan; logika sudah diuji di host dan tidak ada perubahan pada jalur drag satu jari yang sudah terverifikasi.
@@ -9991,6 +9991,21 @@ Perubahan:
 
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
+
+### 19. Zoom diselaraskan dengan XAPK referensi (patch 1.7.16)
+
+Permintaan: **"untuk zoom nya tiru kayak .xapk"**. Audit smali/JADX referensi:
+
+- `d0/e.java` membuat Qozix TileView dengan `ScaleGestureDetector` (`gVar.r`) dan `GestureDetector`, mendaftarkan level detail `{0.0625, 0.125, 0.25, 0.5, 1.0}`, lalu `setScale(0.5f)`.
+- `setMinimumScaleMode(k1.b.c)` = **NONE** → dalam `k1/f.smali:b()` field `g = 0.2f` dipakai sebagai skala minimum (`k`); field `h = 1.0f` sebagai maksimum. Jadi **rentang efektif 0,2–1,0**, awal **0,5**. `setShouldLoopScale(false)` → tidak ada wrap-around; `setTransitionsEnabled(false)` → tanpa animasi transisi.
+- `k1/f.smali:onScale()` melakukan **`scale = getScale() * ScaleGestureDetector.getScaleFactor()`** lalu `d(scale, getFocusX(), getFocusY())`. `d(FII)` meng-clamp skala ke `[k,h]` dan menghitung ulang scroll agar world point di bawah focus tetap di tempat yang sama.
+
+Perubahan di aplikasi:
+- `kMapScaleMin = 0.2f`, `kMapScaleMax = 1.0f`, `kMapScaleDefault = 0.5f` (dipakai juga saat masuk world).
+- Pinch kini **multiplikatif dari skala saat ini** dengan faktor `jarakSekarang / jarakSebelumnya`, bukan lagi `skalaAwal × (jarak/awal)` — persis seperti `getScaleFactor()` referensi. Fokus = midpoint kedua jari; world point di bawah fokus dikunci setiap event.
+- Level detail referensi tetap tercatat sebagai konstanta dokumenter; renderer kita prosedural (warna blok langsung), jadi tidak perlu memilih bitmap per level.
+
+**Pengujian:** host **64/64 + 81/81** lulus — M44 drag sub-blok, M45 anchor/batas/drag pasca-zoom, **M46 baru** memeriksa konstanta 0,2/1,0/0,5, faktor 0,5 (zoom out → 0,25), fokus terjaga, clamp ke 1,0 dan ke 0,2, tanpa loop. Build APK v1.7.16 (code 37) sukses. Pengujian jari sungguhan masih terkendala emulator tanpa injeksi multi-touch (seperti dicatat di §18.4).
 
 ### 17. Kompatibilitas perangkat Infinix / OEM (patch 1.7.9–1.7.10)
 Saat dipasang di **Infinix X6528B (Android 13, arm64-v8a)** aplikasi langsung crash dengan `java.lang.NoClassDefFoundError: Class not found using the boot class loader` tepat setelah log native `NBT Editor native app started`.
