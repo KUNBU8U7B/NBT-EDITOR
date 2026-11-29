@@ -9992,6 +9992,32 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 24. Stabilization pass pasca-fitur hierarki/IME (patch 1.7.23)
+
+Permintaan: "stabilkan aplikasi dari segala aspek agar masih bisa berjalan lancar di device user".
+
+#### 24.1 Audit risiko baru
+- Tree hierarki melakukan DFS `visibleTreeItems()` **dua kali per frame** (breadcrumb + baris) dan sebelumnya setiap frame; pada world 1416 tag ini bisa membebani CPU render thread.
+- `openSet`, `expandAt`, dan `arrayLimit` tumbuh tanpa batas saat node dibuka/tutup berulang atau array besar di-page.
+- `A_WORLD_OPEN_MINECRAFT` bisa mengantri banyak zip+JNI bila tombol ditekan cepat.
+- `NativeTextInput` belum dibersihkan saat Activity dihancurkan; IME bisa mengirim teks ke state yang sudah hilang.
+- `A_TREE_SEARCH`/rename masih membuka flag keypad tanpa IME (sudah diperbaiki di §23, dipertahankan di sini).
+
+#### 24.2 Hardening
+1. **Cache tree**: `EditorState.treeCache` + `treeCacheKey` + `treeRev`. `cachedTreeItems()` hanya melakukan DFS bila kunci berubah (revisi dokumen, filter, path, openSet, paging). `commit()`/`rebuildTreeListing()`, `setExpanded()`, `growArrayPage()`, dan callback teks filter membump revisi. Pemanggil UI memakai cache; tes host tetap memakai `visibleTreeItems()` murni.
+2. **Batas state**: `openSet` maks 512, `expandAt` maks 512, `arrayLimit` maks 128 entri (oldest dihapus). `pruneTreeAnim()` membuang entri animasi lebih tua dari 1 detik setiap frame.
+3. **Guard hand-off MCPE**: tap "Open in Minecraft" diabaikan bila `progressOpen` atau `pendingShareMcWorld` masih aktif.
+4. **Siklus hidup IME**: `MainActivity.onDestroy()` memanggil `NativeTextInput.end()` sebelum `super.onDestroy()`.
+5. `openKeypad()` kini satu titik untuk membuka IME (Search/rename/flat thickness tidak lagi terlewat).
+
+#### 24.3 Pengujian
+- Host: **64/64 + 90/90** lulus dengan ASan/UBSan. Tes baru **M55**: cache dipakai ulang untuk 3000 tag, invalid setelah expand, batas 512/128 state, animasi ter-prune.
+- Perangkat emulator API 37, sweep penuh: dialog opsi ×15, toggle tema ×10, drag peta ×10 + dialog ×10, drawer ×10, tree 1416 tag (expand/collapse ×20 + scroll ×10 + edit + add + undo/redo), Open in Minecraft ×5, SAF cancel ×3, rotasi, background/foreground, 80 tap acak, **15 cold start**.
+  - pid stabil di semua tahap; `am_anr`, tombstone, `FATAL EXCEPTION`, `Shutting down VM` untuk `com.nbteditor`: **nol**.
+  - PSS akhir **43,7 MB** (sebelum hardening ~42,4 MB — kenaikan kecil, tidak runaway).
+- Infinix tidak terhubung selama pass ini, jadi belum ada verifikasi fisik tambahan; build sebelumnya v1.7.20 sudah terverifikasi di Infinix untuk keyboard + wrap.
+- APK: `out/NBTEditor.apk` **v1.7.23 (code 44)**; versi masih 1.7.x sesuai kebijakan.
+
 ### 23. Tree Editor hierarkis satu tampilan (patch 1.7.21–1.7.22)
 
 Permintaan: navigasi Compound/List tidak boleh membuka scene baru; pakai **Hierarchical Tree View** seperti Blocktopograph.

@@ -2271,6 +2271,11 @@ struct EditorState {
     std::unordered_map<uint64_t, int64_t> expandAt;
     // Jumlah elemen array yang ditampilkan per node (dapat ditambah bertahap).
     std::unordered_map<uint64_t, size_t> arrayLimit;
+    // Daftar baris tree di-cache: hanya dibangun ulang bila struktur/expand/
+    // filter berubah. Menghindari DFS penuh setiap frame pada world besar.
+    std::vector<TreeEntry> treeCache;
+    uint64_t treeCacheKey = 0;
+    uint64_t treeRev = 0;
     std::string filter;
     std::vector<std::pair<std::string, uint32_t>> searchHits;
     int selected = -1;                // index inside current listing
@@ -3009,6 +3014,7 @@ bool saveDocument(AppState& a, const std::string& path, std::string& err) {
 void rebuildTreeListing(AppState& a) {
     // the listing is derived on demand by the screen builder; this only resets scroll
     a.ed.selected = -1;
+    ++a.ed.treeRev;              // struktur berubah -> cache tree tidak valid
 }
 
 // ---- dialogs ----------------------------------------------------------------
@@ -3269,11 +3275,15 @@ inline void setExpanded(AppState& a, uint64_t key, bool open, int64_t nowMs) {
     if (open) {
         if (!isExpanded(a, key)) a.ed.openSet.push_back(key);
         a.ed.expandAt[key] = nowMs;
+        // Batasi memori untuk dokumen yang banyak diedit/dibuka-tutup.
+        while (a.ed.openSet.size() > 512) a.ed.openSet.erase(a.ed.openSet.begin());
+        while (a.ed.expandAt.size() > 512) a.ed.expandAt.erase(a.ed.expandAt.begin());
     } else {
         a.ed.openSet.erase(std::remove(a.ed.openSet.begin(), a.ed.openSet.end(), key),
                            a.ed.openSet.end());
         a.ed.expandAt.erase(key);
     }
+    ++a.ed.treeRev;
 }
 inline bool isExpandable(nbt::Type t) {
     return nbt::isContainer(t) || nbt::isArray(t);
@@ -3282,12 +3292,14 @@ inline void growArrayPage(AppState& a, uint64_t key) {
     size_t& limit = a.ed.arrayLimit[key];
     if (limit < 2000) limit = 2000;      // halaman pertama sudah ditampilkan
     limit += 2000;
+    while (a.ed.arrayLimit.size() > 128) a.ed.arrayLimit.erase(a.ed.arrayLimit.begin());
+    ++a.ed.treeRev;
 }
 
 // Satu tampilan hierarkis: seluruh node yang ter-expand di-flatten dari root.
 // Tidak ada lagi "scene" per Compound/List — pathIdx hanya dipakai sebagai
 // anchor fokus (dan kompatibilitas pemanggil lama), bukan sebagai halaman.
-std::vector<TreeEntry> visibleTreeItems(const AppState& a) {
+std::vector<TreeEntry> buildVisibleTreeItems(const AppState& a) {
     std::vector<TreeEntry> out;
     const auto& arena = a.ed.doc.arena;
     if (arena.empty()) return out;
@@ -3368,6 +3380,40 @@ std::vector<TreeEntry> visibleTreeItems(const AppState& a) {
     };
     walk(root, 0);
     return out;
+}
+
+// Akses tree yang di-cache. Kunci mencakup revisi dokumen, filter, path fokus,
+// status expand, dan paging array — jadi DFS penuh hanya terjadi bila benar-
+// benar ada perubahan. Ini menjaga frame tetap ringan pada world ber-ribuan tag.
+inline uint64_t treeMix(uint64_t h, uint64_t v) {
+    return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+}
+std::vector<TreeEntry> cachedTreeItems(AppState& a) {
+    uint64_t key = treeMix(0, a.ed.treeRev);
+    key = treeMix(key, a.ed.filter.size());
+    for (unsigned char c : a.ed.filter) key = treeMix(key, c);
+    key = treeMix(key, a.ed.pathIdx.size());
+    for (uint32_t v : a.ed.pathIdx) key = treeMix(key, v);
+    key = treeMix(key, a.ed.openSet.size());
+    for (uint64_t v : a.ed.openSet) key = treeMix(key, v);
+    key = treeMix(key, a.ed.arrayLimit.size());
+    for (const auto& kv : a.ed.arrayLimit) key = treeMix(key, kv.second);
+    if (a.ed.treeCacheKey != key || a.ed.treeCache.empty()) {
+        a.ed.treeCache = buildVisibleTreeItems(a);
+        a.ed.treeCacheKey = key;
+    }
+    return a.ed.treeCache;
+}
+// Versi tanpa cache untuk tes host yang memeriksa pembangunan murni.
+std::vector<TreeEntry> visibleTreeItems(const AppState& a) {
+    return buildVisibleTreeItems(a);
+}
+inline void pruneTreeAnim(AppState& a) {
+    if (a.ed.expandAt.empty()) return;
+    for (auto it = a.ed.expandAt.begin(); it != a.ed.expandAt.end(); ) {
+        if (a.nowMs - it->second > 1000) it = a.ed.expandAt.erase(it);
+        else ++it;
+    }
 }
 
 // path (indices) from document root to a node, used by navigation & undo
@@ -3720,7 +3766,7 @@ ui::Node buildTree(AppState& a) {
     // pathIdx dipakai bila pemanggil lama men-setnya secara eksplisit.
     std::vector<uint32_t> crumbPath = a.ed.pathIdx;
     if (crumbPath.size() <= 1 && a.ed.selected >= 0) {
-        const auto selEntries = visibleTreeItems(a);
+        const auto selEntries = cachedTreeItems(a);
         if (a.ed.selected < (int)selEntries.size()) {
             const TreeEntry& se = selEntries[a.ed.selected];
             if (se.kind == TreeEntryKind::Node && se.nodeIndex < d.arena.size())
@@ -3819,7 +3865,7 @@ ui::Node buildTree(AppState& a) {
     }
 
     // rows
-    std::vector<TreeEntry> entries = visibleTreeItems(a);
+    std::vector<TreeEntry> entries = cachedTreeItems(a);
     std::vector<ui::Node> rows;
     int rowY = y - a.scrollY;
     for (size_t k = 0; k < entries.size(); ++k) {
@@ -4512,6 +4558,7 @@ inline void advanceDrawerAnimation(AppState& a) {
 
 inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     a.theme = a.dark ? gfx::themeDark() : gfx::themeLight();
+    pruneTreeAnim(a);   // buang entri animasi lama (jika ada)
     advanceDrawerAnimation(a);
     canvas.setScale(a.scale > 0 ? a.scale : 1);
     canvas.clear(a.theme.background);
@@ -5353,9 +5400,9 @@ void commitValue(AppState& a) {
 
 // Container yang menjadi sasaran Add/Paste: node yang dipilih bila ia
 // Compound/List/array, induknya bila scalar, root bila tidak ada seleksi.
-uint32_t treeTarget(const AppState& a) {
+uint32_t treeTarget(AppState& a) {
     const auto& arena = a.ed.doc.arena;
-    const auto entries = visibleTreeItems(a);
+    const auto entries = cachedTreeItems(a);
     if (a.ed.selected >= 0 && a.ed.selected < (int)entries.size()) {
         const TreeEntry& e = entries[a.ed.selected];
         if (e.kind == TreeEntryKind::ArrayElement) return e.nodeIndex;
@@ -5860,6 +5907,8 @@ inline void handleAction(AppState& a, int act) {
             // (NOT Download) and hand the content Uri to Minecraft. No permanent
             // .mcworld is created by this action.
             a.drawerOpen = false;
+            // Tap berulang tidak boleh mengantri banyak zip/JNI sekaligus.
+            if (a.progressOpen || a.pendingShareMcWorld) break;
             if (a.ed.selected >= 0 && a.ed.selected < (int)a.worlds.size()) {
                 auto& w = a.worlds[a.ed.selected];
                 std::string dir = mcWorldTempDir(a);
@@ -6067,7 +6116,7 @@ inline void handleAction(AppState& a, int act) {
 
         // ---------- nbt editor ----------
         case A_TREE_TAP: {
-            auto entries = visibleTreeItems(a);
+            auto entries = cachedTreeItems(a);
             if (a.ed.selected < 0 || a.ed.selected >= (int)entries.size()) break;
             TreeEntry entry = entries[a.ed.selected];
             if (entry.kind == TreeEntryKind::ArrayElement) {
@@ -6089,7 +6138,7 @@ inline void handleAction(AppState& a, int act) {
             }
             break; }
         case A_TREE_LONG: {
-            auto entries = visibleTreeItems(a);
+            auto entries = cachedTreeItems(a);
             if (a.ed.selected < 0 || a.ed.selected >= (int)entries.size()) break;
             TreeEntry entry = entries[a.ed.selected];
             std::vector<std::string> options;
@@ -6168,7 +6217,7 @@ inline void handleAction(AppState& a, int act) {
             break;
         case A_TREE_MORE: {
             // Muat 2000 elemen array berikutnya tanpa mengubah scroll.
-            auto entries = visibleTreeItems(a);
+            auto entries = cachedTreeItems(a);
             if (a.ed.selected >= 0 && a.ed.selected < (int)entries.size()) {
                 const TreeEntry& e = entries[a.ed.selected];
                 if (e.kind == TreeEntryKind::MoreElements) growArrayPage(a, e.key);
@@ -6186,7 +6235,7 @@ inline void handleAction(AppState& a, int act) {
                 a.ed.pathIdx = {a.ed.doc.root};
                 if (depth > 0) {
                     a.ed.pathIdx.push_back(focus);       // auto-expand cabang ini
-                    const auto entries = visibleTreeItems(a);
+                    const auto entries = cachedTreeItems(a);
                     for (int k = 0; k < (int)entries.size(); ++k) {
                         if (entries[k].kind == TreeEntryKind::Node &&
                             entries[k].nodeIndex == focus) {
@@ -6254,7 +6303,7 @@ inline void handleAction(AppState& a, int act) {
             break;
         case A_TREE_DELETE: {
             if (a.ed.selected < 0 || !a.ed.filter.empty()) break;
-            auto entries = visibleTreeItems(a);
+            auto entries = cachedTreeItems(a);
             if (a.ed.selected >= (int)entries.size()) break;
             openDeleteConfirmation(a, entries[a.ed.selected]);
             break; }
@@ -7273,7 +7322,10 @@ void Java_com_nbteditor_MainActivity_onNativeTextChanged(JNIEnv* env, jclass, js
     else if (a.addOpen)       a.addName = text;
     else if (a.renameOpen)    a.renameName = text;
     else if (a.keypadTarget == "flatThickness") a.flatDraft = text;
-    else if (a.keypadTarget == "searchFilter")  a.ed.filter = text;
+    else if (a.keypadTarget == "searchFilter") {
+        a.ed.filter = text;
+        ++a.ed.treeRev;              // hasil pencarian harus segar
+    }
 }
 
 // getCacheDir()/mcworld is the app-private cache; internalDataPath points at
@@ -10918,6 +10970,48 @@ static ui::Node buildKeypadResult(AppState& a) {
               "add=" + std::to_string(addIntoSelected ? 1 : 0) +
               " root=" + std::to_string(addIntoParent ? 1 : 0) +
               " remove=" + std::to_string(removed ? 1 : 0));
+    }
+
+    // M55: stabilisasi — cache tree, batas memori state, dan pruning animasi.
+    {
+        AppState s = makeState(360, 780);
+        s.screen = S_TREE;
+        s.ed = EditorState{};
+        s.ed.doc = newRootCompound();
+        s.ed.pathIdx = {s.ed.doc.root};
+        auto& arena = s.ed.doc.arena;
+        for (int i = 0; i < 3000; ++i) {
+            nbt::Node n; n.type = nbt::Type::Int; n.name = "tag" + std::to_string(i); n.i = i;
+            uint32_t idx = (uint32_t)arena.size();
+            arena.push_back(std::move(n));
+            arena[s.ed.doc.root].kids.push_back(idx);
+        }
+        auto first = cachedTreeItems(s);
+        const uint64_t key1 = s.ed.treeCacheKey;
+        auto second = cachedTreeItems(s);
+        const bool cached = key1 == s.ed.treeCacheKey &&
+                            first.size() == second.size() &&
+                            first.size() == 3000;
+        setExpanded(s, 12345, true, s.nowMs);
+        const auto third = cachedTreeItems(s);
+        const bool invalidated = s.ed.treeCacheKey != key1 && third.size() == 3000;
+
+        for (uint64_t k = 0; k < 600; ++k) setExpanded(s, 900000 + k, true, s.nowMs);
+        const bool boundedExpand = s.ed.openSet.size() <= 512 &&
+                                   s.ed.expandAt.size() <= 512;
+        for (uint64_t k = 0; k < 200; ++k) growArrayPage(s, 700000 + k);
+        const bool boundedPages = s.ed.arrayLimit.size() <= 128;
+
+        s.nowMs += 5000;
+        pruneTreeAnim(s);
+        const bool pruned = s.ed.expandAt.empty();
+        check(cached && invalidated && boundedExpand && boundedPages && pruned,
+              "M55 tree cache + bounded expansion/animation state",
+              "cached=" + std::to_string(cached ? 1 : 0) +
+              " inval=" + std::to_string(invalidated ? 1 : 0) +
+              " open=" + std::to_string(s.ed.openSet.size()) +
+              " pages=" + std::to_string(s.ed.arrayLimit.size()) +
+              " anim=" + std::to_string(s.ed.expandAt.size()));
     }
 
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);

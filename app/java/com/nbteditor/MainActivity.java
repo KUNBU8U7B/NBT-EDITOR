@@ -55,4 +55,12 @@ public class MainActivity extends NativeActivity {
         FilePickerActivity.sContext = getApplicationContext();
         NativeTextInput.attach(this);
     }
+
+    @Override
+    protected void onDestroy() {
+        // Tutup keyboard sebelum Activity hilang; mencegah IME mengirim teks
+        // ke native setelah state dibebaskan.
+        NativeTextInput.end();
+        super.onDestroy();
+    }
 }
