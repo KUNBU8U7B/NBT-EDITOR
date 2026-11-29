@@ -53,12 +53,12 @@
             </intent-filter>
         </activity>
 
-        <!-- Menyerahkan file .mcworld sementara (cache privat) ke Minecraft.
-             Tidak punya UI; hanya content Uri dengan izin baca sementara. -->
+        <!-- Menyerahkan file .mcworld sementara (external-files) ke Minecraft.
+             exported=false seperti referensi; akses hanya via izin Uri. -->
         <provider
             android:name="com.nbteditor.WorldFileProvider"
             android:authorities="com.nbteditor.fileprovider"
-            android:exported="true"
+            android:exported="false"
             android:grantUriPermissions="true" />
 
         <!-- SAF jembatan ke file manager bawaan OS. Tidak punya UI sendiri. -->

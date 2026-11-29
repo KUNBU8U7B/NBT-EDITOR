@@ -9992,6 +9992,56 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 25. Audit fitur di Infinix + perbaikan hand-off & entity (patch 1.7.25)
+
+Diminta: "lakukan pengujian pada perangkat infinix, uji semua fitur", lalu "import world ke Minecraft
+langsung masih gagal", "beberapa entity tidak tampil (villager dll) dan entity di blok yang sama",
+serta "buat 1 file .md penjelasan cara penggunaan".
+
+#### 25.1 Hasil uji fisik Infinix X6528B (Android 13, 720×1612 @320dpi)
+- v1.7.23/24 diinstal dan diuji: menu M (theme, Help & About), dialog world (Edit/Export/Open in
+  Minecraft/Delete), tree 1416 tag (expand 3 level, edit via IME, undo/redo, search, add, rename,
+  copy/paste dengan guard, remove), Show Map (drag, dialog Coords, ENTITIES, drawer swipe),
+  SAF Open/Import, New NBT + Save/Save As, Export .mcworld, flat world, Delete World.
+- **Bug ditemukan & diperbaiki**: "Rename" dari Tag options hanya membuka IME tanpa `openDialog()`,
+  sehingga field "New name" dan tombol RENAME tidak terlihat. Dialog kini dibuka dulu (M56).
+- Catatan perangkat: edge-swipe drawer harus mulai ~55 dp; x=0–40 dp kena gesture BACK sistem.
+- Hand-off MCPE: intent memang membuka MCPE, tetapi folder world baru ternyata berasal dari sesi
+  lama (18:37), sedangkan sesi uji 20:46 hanya membuat-menghapus folder sementara → **import gagal**.
+
+#### 25.2 Referensi `.xapk` (analisis lintas smali/JADX)
+- **Hand-off**: `d0.e` → `androidx.activity.f.run()`: `ACTION_VIEW`, `setPackage(com.mojang.minecraftpe)`,
+  `content://<pkg>.provider/external_files/export.mcworld`, MIME `application/x-mcworld`,
+  `FLAG_ACTIVITY_NEW_TASK` + `FLAG_GRANT_READ_URI_PERMISSION`. File ditaruh di
+  `getExternalFilesDir(null)/export.mcworld`, nama tetap, **tidak dihapus**. Tidak ada
+  `resolveActivity()` / `getApplicationInfo()` / konfirmasi hasil — fire-and-forget.
+- **Entity**: `s.a.c()` mengiterasi **semua potongan 8-byte** dalam nilai `digp` (bisa sampai 21 ID);
+  `t.f` memetakan 123 identifier ke 83 ikon PNG (villager & villager_v2 → `villager.png`).
+  `d0.e.b()` membuat satu marker per entity di `Pos/1048576`; **tidak ada clustering/jitter** —
+  tumpukan diakses lewat `EntitiesNBTActivity` (RecyclerView tanpa batas, per chunk).
+  Spawn marker di `SpawnX/SpawnZ` (`d0.b`).
+
+#### 25.3 Perbaikan kode
+1. Hand-off diselaraskan: external-files `export.mcworld`, provider path `content://.../export.mcworld`,
+   `exported=false`, mode `openFile` mengikuti FileProvider, gate `resolveActivity`/`getApplicationInfo`
+   dihapus, file lama tidak dihapus, external dir dikirim dari Java via `setExternalFilesDirNative`.
+2. `scanMapMarkers()`: loop `off += 8` pada nilai `digp` (sebelumnya `id.size()!=8 → skip`),
+   hanya kunci Overworld 12 byte, kap naik 2048 → 20000. Ini memulihkan ~28 dari 30 villager
+   dan ~57 % entity yang sebelumnya hilang.
+3. Tumpukan entity: badge jumlah di peta; tap pada tumpukan → daftar pilihan; dialog **ENTITIES**
+   memakai chunk yang tepat dan menampilkan semua entity (tanpa potong 8), diurutkan.
+4. Marker spawn memakai `SpawnX/SpawnZ` dari `level.dat`.
+5. Flat world tidak lagi menimpa `CustomFlatWorld` yang ada → `CustomFlatWorld_1`, `_2`, … (M57).
+6. `PANDUAN_PENGGUNAAN.md` dibuat sebagai panduan lengkap satu file.
+
+#### 25.4 Pengujian
+- Host **64/64 + 93/93** ASan/UBSan: M56 rename dialog, M57 flat-world anti-timpa, M58 semua entity
+  tumpukan masuk daftar (12/12 baris).
+- APK `out/NBTEditor.apk` **v1.7.25 (code 46)**. Perangkat Infinix sedang terputus dari ADB saat
+  build final — verifikasi fisik v1.7.25 masih tertunda; minta user colok ulang kabel.
+- Masalah MCPE perlu diverifikasi ulang di perangkat setelah perbaikan: pastikan folder world baru
+  benar-benar muncul dengan timestamp sesuai waktu hand-off, bukan hanya nama yang sama.
+
 ### 24. Stabilization pass pasca-fitur hierarki/IME (patch 1.7.23)
 
 Permintaan: "stabilkan aplikasi dari segala aspek agar masih bisa berjalan lancar di device user".

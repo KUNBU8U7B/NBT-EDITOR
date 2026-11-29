@@ -2437,6 +2437,8 @@ struct AppState {
     int  drawerContentBottom = 0;    // content height, for scroll clamping
     int  drawerSelected = A_NAV_MAP; // highlighted nav action (single-check group)
     std::string activeWorldFolder, activeWorldName, activeWorldIcon;
+    // Spawn point dari level.dat — dipakai marker spawn di peta (referensi d0.b).
+    double mapSpawnX = 0, mapSpawnZ = 0;
 
     // Show Map view state (reference d0.e / d0.a).
     float mapScale = 0.5f;          // clamped to [kMapScaleMin, kMapScaleMax]
@@ -2522,6 +2524,12 @@ inline void zoomMapAt(AppState& a, float anchorPx, float anchorPy, float newScal
 // Guards AppState: the render thread owns it, but the worker thread also
 // touches it (import/export results), so every access is serialised.
 static std::mutex g_stateMutex;
+
+// getExternalFilesDir(null) dikirim dari MainActivity.onCreate(). Referensi
+// MineTuner+ menaruh export.mcworld di direktori ini (app-specific external),
+// bukan di cache privat — ini yang dipakai FileProvider saat hand-off ke MCPE.
+static std::string g_externalFilesDir;
+static std::mutex g_externalDirMutex;
 
 // ---- action handler (single entry point for all interaction) ---------------
 void handleAction(AppState& a, int act);
@@ -4124,45 +4132,49 @@ static std::vector<EntityMarker> scanMapMarkers() {
     std::vector<EntityMarker> out;
     auto keys = ldbIterate({'d','i','g','p'});
     g_entityKeyCount.store((int)keys.size(), std::memory_order_release);
-    // Runs on appWorker (no input stall); still bounded so a huge world cannot
-    // grow memory without limit.
-    const size_t cap = 2048;
+    // Referensi s.a.c(): nilai "digp" berisi N ID aktor 8-byte, bukan selalu
+    // tepat satu. Bug v1.7.24: `if (id.size() != 8) continue` membuang semua
+    // chunk multi-entity — 28 dari 30 villager di world uji hilang.
+    // Bounded by marker count (scan tetap di worker thread, tidak mengunci UI).
+    const size_t cap = 20000;
     for (size_t i = 0; i < keys.size() && out.size() < cap; ++i) {
         const auto& key = keys[i];
-        if (key.size() < 12) continue;
-        // "digp" values are 8-byte actor IDs. The entity NBT lives under
-        // "actorprefix" + that id (reference s.a.c()).
-        auto id = ldbGet(key);
-        if (id.size() != 8) continue;
-        std::vector<uint8_t> entKey = {'a','c','t','o','r','p','r','e','f','i','x'};
-        entKey.insert(entKey.end(), id.begin(), id.end());
-        auto raw = ldbGet(entKey);
-        if (raw.empty()) continue;
-        nbt::ParseOptions opt;   // entity NBT may or may not carry an 8-byte header
-        auto parsed = nbt::parseBytes(raw.data(), raw.size(), "entity", opt);
-        if (!parsed.ok()) {
-            opt.skipHeader = true;
-            opt.strictHeader = false;
-            parsed = nbt::parseBytes(raw.data(), raw.size(), "entity", opt);
-        }
-        if (!parsed.ok()) continue;
-        const nbt::Document& doc = parsed.value;
-        std::string identifier;
-        float ex = 0, ez = 0;
-        bool hasPos = false;
-        for (const auto& n : doc.arena) {
-            if (n.type == nbt::Type::String && n.name == "identifier") identifier = n.s;
-            if (n.type == nbt::Type::List && n.name == "Pos" && n.kids.size() >= 3) {
-                ex = (float)doc.arena[n.kids[0]].d;
-                ez = (float)doc.arena[n.kids[2]].d;
-                hasPos = true;
+        // Referensi selalu memakai dimensi 1 (Overworld): kunci 12 byte.
+        // Kunci 16 byte adalah Nether/End dan tidak boleh dicampur ke peta ini.
+        if (key.size() != 12) continue;
+        auto ids = ldbGet(key);
+        for (size_t off = 0; off + 8 <= ids.size() && out.size() < cap; off += 8) {
+            std::vector<uint8_t> id(ids.begin() + off, ids.begin() + off + 8);
+            std::vector<uint8_t> entKey = {'a','c','t','o','r','p','r','e','f','i','x'};
+            entKey.insert(entKey.end(), id.begin(), id.end());
+            auto raw = ldbGet(entKey);
+            if (raw.empty()) continue;
+            nbt::ParseOptions opt;   // entity NBT may or may not carry an 8-byte header
+            auto parsed = nbt::parseBytes(raw.data(), raw.size(), "entity", opt);
+            if (!parsed.ok()) {
+                opt.skipHeader = true;
+                opt.strictHeader = false;
+                parsed = nbt::parseBytes(raw.data(), raw.size(), "entity", opt);
             }
+            if (!parsed.ok()) continue;
+            const nbt::Document& doc = parsed.value;
+            std::string identifier;
+            float ex = 0, ez = 0;
+            bool hasPos = false;
+            for (const auto& n : doc.arena) {
+                if (n.type == nbt::Type::String && n.name == "identifier") identifier = n.s;
+                if (n.type == nbt::Type::List && n.name == "Pos" && n.kids.size() >= 3) {
+                    ex = (float)doc.arena[n.kids[0]].d;
+                    ez = (float)doc.arena[n.kids[2]].d;
+                    hasPos = true;
+                }
+            }
+            if (!hasPos || identifier.empty()) continue;
+            const char* icon = entityIconFor(identifier);
+            if (!icon) continue;                // projectiles/utilities have no icon
+            out.push_back({ex / 1048576.0f, ez / 1048576.0f, icon, identifier,
+                           std::move(entKey), std::move(raw)});
         }
-        if (!hasPos || identifier.empty()) continue;
-        const char* icon = entityIconFor(identifier);
-        if (!icon) continue;                    // projectiles/utilities have no icon
-        out.push_back({ex / 1048576.0f, ez / 1048576.0f, icon, identifier,
-                       std::move(entKey), std::move(raw)});
     }
     return out;
 }
@@ -4301,18 +4313,35 @@ inline void drawMapView(gfx::Canvas& c, AppState& a, Rect r) {
             markers = g_mapMarkers;
         }
         const int ms = 14;   // design units == 42 device px at scale 3
+        // Referensi menggambar tiap entity di posisi aslinya (tanpa jitter).
+        // Kita menambah badge jumlah supaya tumpukan pada blok yang sama tetap
+        // terlihat; semua entity tetap dipilih lewat dialog "ENTITIES".
+        std::unordered_map<uint64_t, int> stackCnt;
+        for (const auto& m : markers) {
+            int64_t bx = (int64_t)std::floor(m.x), bz = (int64_t)std::floor(m.z);
+            uint64_t sk = ((uint64_t)(uint32_t)bx << 32) | (uint32_t)bz;
+            ++stackCnt[sk];
+        }
         for (const auto& m : markers) {
             int px = r.x + (int)std::floor((m.x * 1048576.0 - left) * bpd);
             int py = r.y + (int)std::floor((m.z * 1048576.0 - top) * bpd);
             if (px + ms < r.x || py + ms < r.y || px > r.right() || py > r.bottom()) continue;
             auto img = gfx::loadAssetImage(std::string("entityIcons/") + m.icon);
             if (img->ok()) c.image({px - ms / 2, py - ms / 2, ms, ms}, *img);
+            int64_t bx = (int64_t)std::floor(m.x), bz = (int64_t)std::floor(m.z);
+            uint64_t sk = ((uint64_t)(uint32_t)bx << 32) | (uint32_t)bz;
+            const int cnt = stackCnt[sk];
+            if (cnt > 1) {
+                c.fill({px + ms - 7, py - 5, 12, 11}, gfx::rgb(0x18, 0x6a, 0x36));
+                c.text(px + ms - 5, py - 3, std::to_string(cnt),
+                       gfx::rgb(0xff, 0xff, 0xff));
+            }
         }
-        // Spawn marker (home.png from the reference).
+        // Spawn marker mengikuti SpawnX/SpawnZ dari level.dat (referensi d0.b).
         auto homeImg = gfx::loadAssetImage("ui/home.png");
         if (homeImg->ok()) {
-            int hx = r.x + (int)std::floor((0 - left) * bpd);
-            int hy = r.y + (int)std::floor((0 - top) * bpd);
+            int hx = r.x + (int)std::floor((a.mapSpawnX - left) * bpd);
+            int hy = r.y + (int)std::floor((a.mapSpawnZ - top) * bpd);
             if (hx >= r.x - 10 && hy >= r.y - 10 && hx <= r.right() && hy <= r.bottom())
                 c.image({hx - 9, hy - 18, 18, 18}, *homeImg);
         }
@@ -5612,8 +5641,13 @@ static void enterWorldEditor(AppState& a, const WorldInfo& w) {
     a.activeWorldIcon = w.iconPath;
     a.mapScale = 0.5f;
     int64_t sx = 0, sz = 0;
-    if (readWorldSpawn(w.folder, sx, sz)) { a.mapCenterX = sx; a.mapCenterZ = sz; }
-    else { a.mapCenterX = 0; a.mapCenterZ = 0; }
+    if (readWorldSpawn(w.folder, sx, sz)) {
+        a.mapCenterX = sx; a.mapCenterZ = sz;
+        a.mapSpawnX = sx;  a.mapSpawnZ = sz;
+    } else {
+        a.mapCenterX = 0; a.mapCenterZ = 0;
+        a.mapSpawnX = 0;  a.mapSpawnZ = 0;
+    }
     a.mapSelection = false;
     ldbClose();
     ldbOpen(w.folder);
@@ -5672,6 +5706,37 @@ static void startWorldImport(AppState& a, const std::string& src,
 // (definitions live in the platform glue section).
 static int shareMcWorldWithMinecraft(const std::string& fileName);
 static std::string mcWorldTempDir(const AppState& a);
+
+// Beberapa entity bisa berada pada blok yang sama. Referensi
+// EntitiesNBTActivity menampilkan SEMUANYA dalam RecyclerView tanpa batas;
+// kita memakai body dialog yang sama seperti daftar opsi lain (tanpa potong 8).
+static void showEntityChoiceDialog(AppState& a, const std::string& title,
+                                   std::vector<EntityChoice> choices) {
+    if (choices.empty()) {
+        pushToast(a, "No entities in this chunk", a.theme.onSurfaceMuted);
+        return;
+    }
+    std::sort(choices.begin(), choices.end(), [](const EntityChoice& l, const EntityChoice& r) {
+        if (l.identifier != r.identifier) return l.identifier < r.identifier;
+        if (l.x != r.x) return l.x < r.x;
+        return l.z < r.z;
+    });
+    a.entityChoices = std::move(choices);
+    openDialog(a, title, "Select an entity to edit", "", 0, "", 0);
+    a.dialog.body.clear();
+    for (size_t i = 0; i < a.entityChoices.size(); ++i) {
+        ui::Node b;
+        b.kind = ui::Kind::Button;
+        b.rect = {24, 0, a.w - 48, 30};
+        b.text = a.entityChoices[i].identifier.empty()
+                 ? a.entityChoices[i].icon : a.entityChoices[i].identifier;
+        b.bg = a.theme.surface; b.fg = a.theme.onSurface;
+        b.border = a.theme.outline; b.borderW = 1;
+        b.radius = 6; b.enabled = true;
+        b.action = A_ENTITY_PICK; b.index = (int)i;
+        a.dialog.body.push_back(b);
+    }
+}
 
 inline void handleAction(AppState& a, int act) {
     std::string err;
@@ -5737,22 +5802,28 @@ inline void handleAction(AppState& a, int act) {
             int64_t wz = (int64_t)std::floor(a.mapCenterZ +
                                             (a.touchY - (kBarH + (a.h - kBarH) / 2)) / bpd);
             a.mapTapX = wx; a.mapTapZ = wz;
-            // Tapping directly on a mob/player icon opens its NBT editor.
-            bool openedEntity = false;
+            // Tap langsung membuka editor entity. Bila beberapa entity menumpuk
+            // di blok yang sama, tampilkan daftar pilihan (referensi
+            // EntitiesNBTActivity) — jangan diam-diam memilih yang pertama.
+            std::vector<EntityChoice> hits;
             {
                 std::lock_guard<std::mutex> lk(g_markersMutex);
                 for (const auto& m : g_mapMarkers) {
                     float mx = m.x * 1048576.0f, mz = m.z * 1048576.0f;
-                    if (std::abs(mx - (float)wx) <= 3 && std::abs(mz - (float)wz) <= 3) {
-                        if (openEntityEditor(a, m)) {
-                            pushToast(a, "Editing " + m.identifier, a.theme.primary);
-                            openedEntity = true;
-                        }
-                        break;
-                    }
+                    if (std::abs(mx - (float)wx) <= 3 && std::abs(mz - (float)wz) <= 3)
+                        hits.push_back(m);
                 }
             }
-            if (openedEntity) break;
+            if (hits.size() == 1) {
+                if (openEntityEditor(a, hits[0])) {
+                    pushToast(a, "Editing " + hits[0].identifier, a.theme.primary);
+                    break;
+                }
+            } else if (hits.size() > 1) {
+                showEntityChoiceDialog(a, "Entities at (" + std::to_string(wx) + ", " +
+                                       std::to_string(wz) + ")", std::move(hits));
+                break;
+            }
             int64_t cx = (int64_t)std::floor((double)wx / 16.0);
             int64_t cz = (int64_t)std::floor((double)wz / 16.0);
             openDialog(a, "Coords(" + std::to_string(wx) + ", " + std::to_string(wz) + ") Chunk("
@@ -5773,36 +5844,21 @@ inline void handleAction(AppState& a, int act) {
         case A_MAP_ENTITIES: {
             int64_t cx = (int64_t)std::floor((double)a.mapTapX / 16.0);
             int64_t cz = (int64_t)std::floor((double)a.mapTapZ / 16.0);
-            a.entityChoices.clear();
+            // Referensi EntitiesNBTActivity: daftar entity tepat pada chunk
+            // yang disentuh, semua ditampilkan (bukan radius 32 blok & potong 8).
+            std::vector<EntityChoice> choices;
             {
                 std::lock_guard<std::mutex> lk(g_markersMutex);
                 for (const auto& m : g_mapMarkers) {
-                    float dx = m.x * 1048576.0f - (float)a.mapTapX;
-                    float dz = m.z * 1048576.0f - (float)a.mapTapZ;
-                    // Nearby radius is more forgiving than an exact chunk match
-                    // (markers are sampled, so a chunk may have none loaded).
-                    if (dx * dx + dz * dz <= 32.0f * 32.0f) a.entityChoices.push_back(m);
+                    int64_t ex = (int64_t)std::floor(m.x);
+                    int64_t ez = (int64_t)std::floor(m.z);
+                    int64_t mcx = (int64_t)std::floor((double)ex / 16.0);
+                    int64_t mcz = (int64_t)std::floor((double)ez / 16.0);
+                    if (mcx == cx && mcz == cz) choices.push_back(m);
                 }
             }
-            if (a.entityChoices.empty()) {
-                pushToast(a, "No entities in this chunk", a.theme.onSurfaceMuted);
-                break;
-            }
-            openDialog(a, "Chunk Entities at (" + std::to_string(cx) + ", " +
-                          std::to_string(cz) + ")", "Select an entity to edit", "", 0, "", 0);
-            a.dialog.body.clear();
-            for (size_t i = 0; i < a.entityChoices.size() && i < 8; ++i) {
-                ui::Node b;
-                b.kind = ui::Kind::Button;
-                b.rect = {24, 0, a.w - 48, 30};
-                b.text = a.entityChoices[i].identifier.empty()
-                         ? a.entityChoices[i].icon : a.entityChoices[i].identifier;
-                b.bg = a.theme.surface; b.fg = a.theme.onSurface;
-                b.border = a.theme.outline; b.borderW = 1;
-                b.radius = 6; b.enabled = true;
-                b.action = A_ENTITY_PICK; b.index = (int)i;
-                a.dialog.body.push_back(b);
-            }
+            showEntityChoiceDialog(a, "Chunk Entities at (" + std::to_string(cx) + ", " +
+                                   std::to_string(cz) + ")", std::move(choices));
             break; }
         case A_ENTITY_PICK: {
             if (a.ed.selected < 0 || a.ed.selected >= (int)a.entityChoices.size()) break;
@@ -5913,10 +5969,10 @@ inline void handleAction(AppState& a, int act) {
                 auto& w = a.worlds[a.ed.selected];
                 std::string dir = mcWorldTempDir(a);
                 ensureDir(dir);
-                std::error_code ec;
-                for (fs::directory_iterator it(dir, ec), end; it != end; it.increment(ec))
-                    if (it->path().extension() == ".mcworld") fs::remove(it->path(), ec);
-                std::string temp = joinPath(dir, w.internalName + ".mcworld");
+                // Jangan hapus file lama: referensi menimpa export.mcworld yang
+                // sama. Menghapus bisa memutus Uri yang sedang dipakai MCPE.
+                // Nama tetap juga menghindari encoded path pada content Uri.
+                std::string temp = joinPath(dir, "export.mcworld");
                 pushToast(a, "Compiling world...", a.theme.primary);
                 a.progressOpen = true;
                 a.progressTitle = "Compiling world...";
@@ -6196,9 +6252,16 @@ inline void handleAction(AppState& a, int act) {
             } else if (choice == "Collapse" && entry.kind == TreeEntryKind::Node) {
                 setExpanded(a, entry.key, false, a.nowMs);
             } else if (choice == "Rename" && entry.kind == TreeEntryKind::Node) {
+                // Bug device v1.7.23: Cabang ini dulu hanya men-set renameOpen
+                // lalu membuka IME tanpa openDialog(), sehingga field "New name"
+                // dan tombol RENAME tidak pernah digambar — keyboard muncul
+                // di atas tree tanpa dialog yang terlihat. Buka dialog dulu.
+                openDialog(a, "Rename", "Enter a new name for this tag.",
+                           "RENAME", A_KEY_ENTER, "CANCEL", A_DIALOG_NEG);
                 a.renameOpen = true;
                 a.renameIdx = entry.nodeIndex;
                 a.renameName = a.ed.doc.arena[entry.nodeIndex].name;
+                a.addError.clear();
                 openKeypad(a, "renameName", false, a.renameName);
             } else if (choice == "Copy" && entry.kind == TreeEntryKind::Node) {
                 a.ed.clipIdx = entry.nodeIndex;
@@ -6460,12 +6523,27 @@ inline void handleAction(AppState& a, int act) {
                 pushToast(a, "Total layer thickness exceeds the limit (384).", a.theme.error);
                 break;
             }
+            // Jangan pernah menimpa flat world yang sudah ada. Import memakai
+            // suffix _1/_2; lakukan hal yang sama di sini agar menekan "N"
+            // dua kali tidak menghancurkan world sebelumnya.
             std::string dir = joinPath(a.worldsRoot, "CustomFlatWorld");
+            std::string flatName = "Custom Flat World";
+            if (fs::exists(dir)) {
+                for (int n = 1; n < 1000; ++n) {
+                    std::string cand = joinPath(a.worldsRoot,
+                                                "CustomFlatWorld_" + std::to_string(n));
+                    if (!fs::exists(cand)) {
+                        dir = cand;
+                        flatName = "Custom Flat World " + std::to_string(n);
+                        break;
+                    }
+                }
+            }
             ensureDir(dir);
             std::string lvlPath = joinPath(dir, "level.dat");
             std::vector<FlatLayer> layers = a.flatLayers;
             if (a.flatBaseLayer) layers.push_back({"minecraft:bedrock", 1});
-            nbt::Document doc = newLevelDat("Custom Flat World");
+            nbt::Document doc = newLevelDat(flatName);
             // set FlatWorldLayers
             bool found = false;
             for (auto& n : doc.arena) {
@@ -6486,10 +6564,10 @@ inline void handleAction(AppState& a, int act) {
                 pushToast(a, "Could not write level.dat", a.theme.error);
                 break;
             }
-            app::writeText(joinPath(dir, "levelname.txt"), "Custom Flat World");
+            app::writeText(joinPath(dir, "levelname.txt"), flatName);
             listWorlds(a);
             popScreenTo(a, S_WORLDS);
-            pushToast(a, "World created", a.theme.success);
+            pushToast(a, "World created: " + flatName, a.theme.success);
             break; }
 
         // ---------- dialogs ----------
@@ -7310,6 +7388,17 @@ void endNativeTextInput() {
 }
 
 extern "C" __attribute__((visibility("default")))
+void Java_com_nbteditor_MainActivity_setExternalFilesDirNative(JNIEnv* env, jclass, jstring s) {
+    if (!s) return;
+    const char* chars = env->GetStringUTFChars(s, nullptr);
+    if (!chars) return;
+    const std::string path(chars);
+    env->ReleaseStringUTFChars(s, chars);
+    std::lock_guard<std::mutex> lk(g_externalDirMutex);
+    g_externalFilesDir = path;
+}
+
+extern "C" __attribute__((visibility("default")))
 void Java_com_nbteditor_MainActivity_onNativeTextChanged(JNIEnv* env, jclass, jstring s) {
     if (!s) return;
     const char* chars = env->GetStringUTFChars(s, nullptr);
@@ -7328,10 +7417,12 @@ void Java_com_nbteditor_MainActivity_onNativeTextChanged(JNIEnv* env, jclass, js
     }
 }
 
-// getCacheDir()/mcworld is the app-private cache; internalDataPath points at
-// <app>/files, so ../cache reaches the same directory Java uses.
+// Sama seperti referensi: <external-files>/export.mcworld. Fallback ke filesDir
+// hanya untuk host test (tidak ada Java / getExternalFilesDir).
 static std::string mcWorldTempDir(const AppState& a) {
-    return joinPath(joinPath(a.filesDir, ".."), "cache/mcworld");
+    std::lock_guard<std::mutex> lk(g_externalDirMutex);
+    if (!g_externalFilesDir.empty()) return g_externalFilesDir;
+    return a.filesDir;
 }
 
 // Called on the render thread (under g_stateMutex) right after dispatchTouch.
@@ -11012,6 +11103,104 @@ static ui::Node buildKeypadResult(AppState& a) {
               " open=" + std::to_string(s.ed.openSet.size()) +
               " pages=" + std::to_string(s.ed.arrayLimit.size()) +
               " anim=" + std::to_string(s.ed.expandAt.size()));
+    }
+
+    // M56: regresi device v1.7.23 — "Rename" dari menu Tag options harus
+    // membuka dialog yang terlihat, bukan hanya keyboard IME.
+    {
+        AppState s = makeState(360, 780);
+        s.screen = S_TREE;
+        s.ed = EditorState{};
+        s.ed.doc = newRootCompound();
+        s.ed.pathIdx = {s.ed.doc.root};
+        uint32_t child = (uint32_t)s.ed.doc.arena.size();
+        {
+            nbt::Node n; n.type = nbt::Type::String; n.name = "OldName"; n.s = "v";
+            s.ed.doc.arena.push_back(std::move(n));
+        }
+        s.ed.doc.arena[s.ed.doc.root].kids.push_back(child);
+
+        TreeEntry e;
+        e.kind = TreeEntryKind::Node;
+        e.nodeIndex = child;
+        e.parent = s.ed.doc.root;
+        s.tagOptionList = {"Rename"};
+        s.tagOptionEntry = e;
+        s.ed.selected = 0;
+        s.ed.filter = "OldName";
+        handleAction(s, A_TAG_OPTION);
+
+        const bool dialogOpened = s.dialog.open && s.dialog.title == "Rename" &&
+                                  s.dialog.pos == "RENAME";
+        const bool stateReady = s.renameOpen && s.renameIdx == child &&
+                                s.renameName == "OldName";
+        const bool keypadReady = s.keypadOpen && s.keypadTarget == "renameName";
+
+        keypadClear(s);
+        applyKey(s, "NewName");
+        handleAction(s, A_KEY_ENTER);
+        const bool renamed = s.ed.doc.arena[child].name == "NewName" &&
+                             !s.renameOpen && !s.dialog.open;
+
+        check(dialogOpened && stateReady && keypadReady && renamed,
+              "M56 rename dialog opens from Tag options",
+              "dlg=" + std::to_string(dialogOpened ? 1 : 0) +
+              " state=" + std::to_string(stateReady ? 1 : 0) +
+              " ime=" + std::to_string(keypadReady ? 1 : 0) +
+              " renamed=" + std::to_string(renamed ? 1 : 0));
+    }
+
+    // M57: membuat flat world tidak boleh menimpa CustomFlatWorld yang ada.
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        AppState s = makeState(360, 780);
+        fs::path tmp = fs::temp_directory_path();
+        s.worldsRoot = (tmp / ("nbt_flat_" + std::to_string((long)getpid()))).string();
+        fs::remove_all(s.worldsRoot, ec);
+        fs::create_directories(s.worldsRoot, ec);
+        fs::path first = fs::path(s.worldsRoot) / "CustomFlatWorld";
+        fs::create_directories(first, ec);
+        app::writeText((first / "levelname.txt").string(), "Original Flat");
+        app::writeText((first / "keep.txt").string(), "unchanged");
+
+        handleAction(s, A_FLAT_CREATE);
+
+        const bool originalSafe = fs::exists(first / "keep.txt") &&
+                                  app::readLevelName(first) == "Original Flat";
+        fs::path second = fs::path(s.worldsRoot) / "CustomFlatWorld_1";
+        const bool createdNew = fs::exists(second / "level.dat") &&
+                                app::readLevelName(second) == "Custom Flat World 1";
+        const bool listed = s.worlds.size() == 2;
+        check(originalSafe && createdNew && listed,
+              "M57 flat world creation never overwrites existing world",
+              "safe=" + std::to_string(originalSafe ? 1 : 0) +
+              " new=" + std::to_string(createdNew ? 1 : 0) +
+              " worlds=" + std::to_string(s.worlds.size()));
+    }
+
+    // M58: entity yang menumpuk di satu blok harus semua masuk daftar pilihan
+    // (referensi EntitiesNBTActivity), bukan cuma 8 atau satu entity.
+    {
+        AppState s = makeState(360, 780);
+        s.screen = S_MAP;
+        std::vector<EntityChoice> many;
+        for (int i = 0; i < 12; ++i) {
+            EntityChoice e;
+            e.x = 100.0f; e.z = -50.0f;
+            e.identifier = "minecraft:villager_v2";
+            e.icon = "villager.png";
+            e.nbt = {0x0a, 0x00, 0x00};
+            many.push_back(std::move(e));
+        }
+        showEntityChoiceDialog(s, "Entities at (100, -50)", std::move(many));
+        const bool allListed = s.entityChoices.size() == 12 && s.dialog.body.size() == 12;
+        const bool dialogOpen = s.dialog.open &&
+                                s.dialog.title.find("Entities at") != std::string::npos;
+        check(allListed && dialogOpen,
+              "M58 all stacked entities listed (no 8-row cap)",
+              "choices=" + std::to_string(s.entityChoices.size()) +
+              " rows=" + std::to_string(s.dialog.body.size()));
     }
 
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);

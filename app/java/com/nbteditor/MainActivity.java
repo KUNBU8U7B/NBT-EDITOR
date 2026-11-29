@@ -20,6 +20,9 @@ public class MainActivity extends NativeActivity {
     /** Returns true when native code consumed BACK (drawer/dialog/editor/home). */
     public static native boolean onBackPressedNative();
 
+    /** Lokasi getExternalFilesDir(null), dipakai native untuk export.mcworld. */
+    public static native void setExternalFilesDirNative(String path);
+
     /** Dipanggil dari thread render native. 0 = Minecraft menerima file. */
     public static int openInMinecraft(String fileName) {
         return FilePickerActivity.openInMinecraft(fileName);
@@ -53,6 +56,12 @@ public class MainActivity extends NativeActivity {
         // Dibutuhkan FilePickerActivity.openInMinecraft() walau SAF picker
         // belum pernah dibuka (misal langsung memilih "Open in Minecraft").
         FilePickerActivity.sContext = getApplicationContext();
+        // Referensi memakai getExternalFilesDir(null)/export.mcworld agar
+        // FileProvider dapat memberikannya ke Minecraft tanpa izin penyimpanan.
+        try {
+            setExternalFilesDirNative(getExternalFilesDir(null).getAbsolutePath());
+        } catch (Throwable ignored) {
+        }
         NativeTextInput.attach(this);
     }
 

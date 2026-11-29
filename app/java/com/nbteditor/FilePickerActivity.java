@@ -5,7 +5,6 @@ import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
@@ -84,7 +83,11 @@ public class FilePickerActivity extends Activity {
         Context ctx = sContext;
         if (ctx == null || fileName == null || fileName.isEmpty()) return MC_BAD_FILE;
         try {
-            File dir = new File(ctx.getCacheDir(), WorldFileProvider.PATH);
+            // Referensi memakai getExternalFilesDir(null)/export.mcworld.
+            // File di app-specific external storage bisa dibaca FileProvider
+            // tanpa izin penyimpanan, dan tidak meninggalkan file di Download.
+            File dir = ctx.getExternalFilesDir(null);
+            if (dir == null) return MC_BAD_FILE;
             File file = new File(dir, fileName);
             if (!file.isFile() || file.length() == 0) return MC_BAD_FILE;
 
@@ -103,25 +106,15 @@ public class FilePickerActivity extends Activity {
             }
             if (read < 2 || magic[0] != 'P' || magic[1] != 'K') return MC_BAD_FILE;
 
-            PackageManager pm = ctx.getPackageManager();
-            try {
-                pm.getApplicationInfo(MINECRAFT_PACKAGE, 0);
-            } catch (PackageManager.NameNotFoundException e) {
-                return MC_NOT_INSTALLED;
-            }
-
+            // Referensi tidak memakai getApplicationInfo()/resolveActivity():
+            // keduanya bisa menggagalkan hand-off pada ROM yang membatasi
+            // package visibility walaupun Minecraft terpasang. Cukup fire the
+            // explicit intent dan tangkap ActivityNotFoundException.
             Intent view = new Intent(Intent.ACTION_VIEW);
             view.setPackage(MINECRAFT_PACKAGE);
             view.setDataAndType(uri, WorldFileProvider.MIME);
-            view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            view.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            if (view.resolveActivity(pm) == null) return MC_CANNOT_OPEN;
-
-            // Grant eksplisit juga diberikan: beberapa versi MCPE tidak
-            // menerima grant hanya dari flag Intent saat activity diluncurkan
-            // dengan FLAG_ACTIVITY_NEW_TASK dari konteks aplikasi.
-            ctx.grantUriPermission(MINECRAFT_PACKAGE, uri,
-                                   Intent.FLAG_GRANT_READ_URI_PERMISSION);
             try {
                 ctx.startActivity(view);
             } catch (ActivityNotFoundException e) {
