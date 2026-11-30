@@ -9992,6 +9992,61 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 29. Bug hunt tersembunyi — hardening lintas modul (patch 1.7.29)
+
+Permintaan: "cari bug aplikasi yang masih tersembunyi". Audit paralel: logika NBT/state, Java/JNI
+glue, dan interaksi/render. Temuan & perbaikan:
+
+#### 29.1 Dialog & navigasi
+- `closeDialog()` dulu tidak membersihkan `valueOpen/addOpen/renameOpen/customKeyOpen`. BACK dari
+  editor nilai meracuni dialog berikutnya (Rename menampilkan field lama / commit ke tag salah).
+  Sekarang semua mode dibersihkan; CANCEL search juga menutup IME.
+- CANCEL_value/add/rename dulu menimpa `a.dialog` langsung → keyboard perangkat tetap muncul.
+- `back()` dulu hanya cek `dirty` di S_TREE/S_MAP → melalui Help bisa membuang perubahan tanpa
+  konfirmasi. Sekarang cek `dirty && ed.open`.
+- `setScreen()` mereset `scrollY` (file dibuka dari browser yang tergulir dulu tampil kosong).
+- Long-press >480 ms pada tombol tanpa `actionLong` dulu menelan tap; sekarang fallback ke aksi normal.
+- **Open Custom NBT** dulu mustahil dipakai: tidak ada field input dan OK membuka dialog yang sama
+  terus. Sekarang ada field `customKey`, IME aktif, OK → `openDbKeyEditor(key)`.
+- Ketebalan layer flat world: IME Done tidak mengirim `A_KEY_ENTER` di device → tombol **Apply**
+  ditambahkan; EditText memilih semua teks awal agar mengetik mengganti "2", bukan "25".
+- Daftar opsi dialog: baris menjadi anak `Kind::Scroll` (hit-test ter-clip), modal scrim tidak lagi
+  membiarkan list di belakang ikut bergulir, progress dialog punya barrier.
+
+#### 29.2 Logika NBT & data
+- **Save As** dulu menulis ke Uri SAF / kunci LevelDB asal meski user memilih target baru.
+  `saveDocument(..., explicitTarget=true)` sekarang menulis ke target dan menghapus flag asal.
+- Undo/redo dulu menyisakan `pathIdx`/`valueIdx`/`renameIdx` lama → OOB read di breadcrumb.
+  `sanitizeEditorIndices()` memfilter indeks setelah arena menyusut.
+- Parsing NBT LevelDB multi-MB dulu dilakukan **di bawah `g_stateMutex`** → render thread beku.
+  Sekarang parsing di worker, lock hanya saat publish; header level.dat dipertahankan saat save.
+- Float/Double dulu diformat `%g` (6 digit) → nilai berubah hanya karena buka+SAVE.
+  Sekarang `%.9g` (Float) / `%.17g` (Double).
+- Menambah elemen ke `TAG_List` kosong bertipe `TAG_End` dulu menghasilkan dokumen gagal validasi;
+  sekarang dinaikkan ke `Byte`.
+- Undo stack dibatasi total ~24 MB (sebelumnya 200 snapshot penuh bisa ratusan MB → OOM).
+- Filter search sekarang mereset seleksi & scroll; marker peta dijaga generation/world switch.
+- `goHome()` membersihkan editor (doc/undo/filter/dirty) dan menutup LevelDB.
+- ZIP impor: `rd16/rd32` bounds-checked, batas entry/ukuran, cek inflate, dan tolak zip-slip `..`.
+
+#### 29.3 Java / JNI
+- `NativeTextInput`: `detach()` menghapus EditText lama saat Activity dibuat ulang (rotasi/process
+  death), dan `begin()` membuat ulang bila konteks berbeda. `MainActivity.onDestroy()` memanggilnya.
+- `onNativeTextChanged` sekarang mengabaikan teks IME yang datang setelah keypad ditutup.
+- `onBackPressedNative()` mengembalikan `JNI_FALSE` bila render thread sudah mati agar Java bisa
+  memanggil `super.onBackPressed()`.
+- `writePickedFile()` tidak lagi `FindClass` dari thread ter-attach; memakai class ref yang di-cache
+  lewat `MainActivity.writeBytes()`.
+- FilePicker: cancel dibedakan dari error, chooser tidak diluncurkan dua kali saat Activity recreated,
+  `createTempFile` menghindari tabrakan nama, `openInMinecraft` menolak nama traversal.
+- `WorldFileProvider.openFile()` hanya mengizinkan mode baca; filter VIEW yang tidak berfungsi
+  dihapus dari manifest.
+
+#### 29.4 Pengujian
+- Host **64/64 + 101/101** ASan/UBSan. Tes baru M62–M66: mode dialog bersih, indeks undo aman,
+  presisi float/double, tipe list kosong, field Custom NBT.
+- APK `out/NBTEditor.apk` **v1.7.29 (code 50)**. Perangkat sedang tidak terhubung saat build final.
+
 ### 28. Perbaikan bug Multiplayer NBT (patch 1.7.28)
 
 User melaporkan: "edit multiplayer nya tidak tampil".

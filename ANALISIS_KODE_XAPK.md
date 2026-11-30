@@ -7300,6 +7300,13 @@ Kode `DrawerActivity`:
 
 **STATUS (v1.7.15): hand-off MCPE mengikuti smali referensi `androidx/activity/f.smali`** — ACTION_VIEW dipaksa ke paket `com.mojang.minecraftpe` (tanpa chooser), MIME `application/x-mcworld`, grant baca eksplisit, `<queries>` untuk API 30+, dan status sukses hanya setelah penerima menerima Intent. File tetap di cache privat (`getCacheDir()/mcworld/`), bukan Download. Drag Show Map memakai centre `double` (fraksi blok tidak dibuang), wrapping teks memakai satu `gfx::wrapText()` + tinggi dari jumlah baris. Detail lengkap: `DOKUMENTASI.md` §18.
 
+**STATUS (v1.7.29): bug hunt tersembunyi.** Perbaikan: dialog-mode cleanup (BACK/CANCEL),
+Custom NBT field + Apply ketebalan, scroll reset/ Modal barrier, long-press fallback, Save-As target
+eksplisit, sanitasi indeks undo, parsing DB di worker, presisi Float/Double, list End→Byte,
+batas memori undo, zip bounds/zip-slip, IME detach & late-commit guard, JNI class cache via
+MainActivity, picker cancellation/recreation/temp-name. Detail `DOKUMENTASI.md` §29. Tes host
+64/64 + 101/101.
+
 **STATUS (v1.7.28): Multiplayer NBT diperbaiki.** Bug: tombol hanya memunculkan toast
 "Players: N (tap a key to edit)" tanpa daftar. Sekarang dialog "Multiplayer NBT" menampilkan
 semua kunci `player_server_*` (label = suffix ke-14, sama seperti `f0.b` referensi), bisa digulir,

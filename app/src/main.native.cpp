@@ -1884,13 +1884,23 @@ Result<std::vector<ZipEntry>> unzip(const std::string& path) {
     }
     if (eocd == std::string::npos)
         return Result<std::vector<ZipEntry>>::fail(Err::IoError, "Not a zip file (no end record)");
-    auto rd16 = [&](size_t o) { return (uint16_t)(b[o] | (b[o + 1] << 8)); };
-    auto rd32 = [&](size_t o) { return (uint32_t)(b[o] | (b[o+1] << 8) | (b[o+2] << 16) | ((uint32_t)b[o+3] << 24)); };
-    uint32_t count = rd32(eocd + 10);
+    // Semua pembacaan wajib bounds-checked: zip jahat bisa menulis angka
+    // besar pada count/usize/offset dan memicu OOB read atau alokasi GB.
+    auto rd16 = [&](size_t o) -> uint16_t {
+        if (o + 2 > b.size()) return 0;
+        return (uint16_t)(b[o] | (b[o + 1] << 8));
+    };
+    auto rd32 = [&](size_t o) -> uint32_t {
+        if (o + 4 > b.size()) return 0;
+        return (uint32_t)(b[o] | (b[o+1] << 8) | (b[o+2] << 16) | ((uint32_t)b[o+3] << 24));
+    };
+    constexpr uint32_t kMaxEntries = 200000;
+    constexpr uint32_t kMaxEntryBytes = 512u * 1024u * 1024u;
+    uint32_t count = std::min(rd32(eocd + 10), kMaxEntries);
     size_t   cd = rd32(eocd + 16);
 
     std::vector<ZipEntry> out;
-    out.reserve(count);
+    out.reserve(std::min<size_t>(count, 4096));
     size_t p = cd;
     for (uint32_t k = 0; k < count && p + 46 <= b.size(); ++k) {
         if (rd32(p) != 0x02014b50) break;
@@ -1901,25 +1911,29 @@ Result<std::vector<ZipEntry>> unzip(const std::string& path) {
         uint16_t elen = rd16(p + 30);
         uint16_t clen = rd16(p + 32);
         uint32_t lho = rd32(p + 42);
+        if (p + 46 + nlen + elen + clen > b.size() || usize > kMaxEntryBytes ||
+            csize > kMaxEntryBytes) break;
         std::string name((const char*)b.data() + p + 46, nlen);
-        // local header
         size_t lh = lho;
-        if (rd32(lh) != 0x04034b50) break;
+        if (lh + 30 > b.size() || rd32(lh) != 0x04034b50) break;
         uint16_t lnlen = rd16(lh + 26);
         uint16_t lelen = rd16(lh + 28);
+        if (lh + 30 + lnlen + lelen > b.size()) break;
         size_t dataOff = lh + 30 + lnlen + lelen;
 
         ZipEntry e;
         e.name = name;
         e.isDir = (!name.empty() && name.back() == '/');
         if (method == 0) {
-            if (dataOff + csize <= b.size()) e.data.assign(b.begin() + dataOff, b.begin() + dataOff + csize);
-        } else if (method == 8) {
+            if (csize <= kMaxEntryBytes && dataOff + csize <= b.size())
+                e.data.assign(b.begin() + dataOff, b.begin() + dataOff + csize);
+        } else if (method == 8 && csize <= kMaxEntryBytes) {
             e.data.resize(usize);
             z_stream zs{}; zs.next_in = (Bytef*)(b.data() + dataOff); zs.avail_in = csize;
             zs.next_out = e.data.data(); zs.avail_out = usize;
             if (inflateInit2(&zs, -15) == Z_OK) {
-                inflate(&zs, Z_FINISH);
+                int zr = inflate(&zs, Z_FINISH);
+                if (zr != Z_STREAM_END) e.data.clear();
                 inflateEnd(&zs);
             }
         }
@@ -1933,9 +1947,15 @@ Result<void> extractZip(const std::string& zipPath, const std::string& destDir) 
     auto entries = unzip(zipPath);
     if (!entries.ok()) return Result<void>::fail(entries.err, entries.detail);
     std::error_code ec;
+    const fs::path root = fs::weakly_canonical(fs::path(destDir), ec);
     for (auto& e : entries.value) {
         if (e.isDir) continue;
-        fs::path dest = fs::path(destDir) / e.name;
+        // Zip-slip: tolak nama absolut / ".." yang keluar dari folder world.
+        if (e.name.empty() || e.name[0] == '/' || e.name[0] == '\\' ||
+            e.name.find("..") != std::string::npos) continue;
+        fs::path dest = fs::weakly_canonical(fs::path(destDir) / e.name, ec);
+        if (ec || dest.string().compare(0, root.string().size(), root.string()) != 0)
+            continue;
         if (!dest.parent_path().empty()) fs::create_directories(dest.parent_path(), ec);
         FILE* f = std::fopen(dest.string().c_str(), "wb");
         if (!f) return Result<void>::fail(Err::WriteFailed, "Cannot create " + dest.string());
@@ -2240,7 +2260,7 @@ enum Act {
     A_NAV_CHANGE_WORLD, A_NAV_OVERWORLD, A_NAV_NETHER, A_NAV_END,
     A_NAV_BIOMEDATA, A_NAV_PORTALS, A_NAV_ENTITIES, A_NAV_CUSTOM,
     A_MAP_TAP, A_MAP_SELECT, A_MAP_ENTITIES, A_ENTITY_PICK, A_PLAYER_PICK,
-    A_HOME, A_HOME_CONFIRM, A_BACK,
+    A_CUSTOM_KEY_OK, A_FLAT_APPLY, A_HOME, A_HOME_CONFIRM, A_BACK,
 };
 
 // SAF (device file manager) modes. Mirror FilePickerActivity.MODE_* in Java.
@@ -2301,6 +2321,7 @@ struct EditorState {
         std::string label;
         std::vector<nbt::Node> arena;
         uint32_t root = 0;
+        size_t bytes = 0;        // perkiraan, untuk batas memori undo
     };
     std::vector<UndoEntry> undoStack;
     std::vector<UndoEntry> redoStack;
@@ -2399,6 +2420,9 @@ struct AppState {
     bool keypadOpen = false;
     std::string keypadTarget;         // "value" | "addName" | "renameName" | "searchFilter"
     std::string keypadBuf;
+    // "Open Custom NBT": field bebas untuk kunci LevelDB apa pun.
+    bool customKeyOpen = false;
+    std::string customKey;
     // Daftar opsi di dialog modal bisa lebih panjang dari layar (entity
     // bertumpuk, tag options). Offset ini menggulirnya tanpa mengubah state.
     int dialogListScroll = 0;
@@ -2578,11 +2602,13 @@ inline void beginNativeTextInput(AppState& a) {
     if (a.valueOpen)       { a.keypadTarget = "value";       a.keypadBuf = a.valueText; }
     else if (a.addOpen)    { a.keypadTarget = "addName";     a.keypadBuf = a.addName; }
     else if (a.renameOpen) { a.keypadTarget = "renameName";  a.keypadBuf = a.renameName; }
+    else if (a.customKeyOpen) { a.keypadTarget = "customKey"; a.keypadBuf = a.customKey; }
     else if (a.ed.showSearch) { a.keypadTarget = "searchFilter"; a.keypadBuf = a.ed.filter; }
     a.keypadNumeric = a.valueOpen && a.valueNumeric;
 }
 #endif
-bool saveDocument(AppState& a, const std::string& path, std::string& err);
+bool saveDocument(AppState& a, const std::string& path, std::string& err,
+                  bool explicitTarget = false);
 void pushToast(AppState& a, const std::string& msg, gfx::Color c);
 void openDialog(AppState& a, const std::string& title, const std::string& msg,
                 const std::string& pos, int posAct, const std::string& neg, int negAct,
@@ -3004,7 +3030,16 @@ bool openDocument(AppState& a, const std::string& path, bool levelDat, std::stri
     return true;
 }
 
-bool saveDocument(AppState& a, const std::string& path, std::string& err) {
+bool saveDocument(AppState& a, const std::string& path, std::string& err,
+                  bool explicitTarget) {
+    // Save As dengan target eksplisit harus menulis ke target itu, bukan
+    // kembali ke Uri SAF / kunci LevelDB asal (bug data loss).
+    if (explicitTarget) {
+        a.ed.pickedFile = false;
+        a.ed.dbBacked = false;
+        a.pickedSaveUri.clear();
+        a.ed.dbKey.clear();
+    }
     auto encoded = a.ed.levelDat ? nbt::serializeLevelDat(a.ed.doc) : nbt::serialize(a.ed.doc);
     if (!encoded.ok()) {
         err = nbt::errText(encoded.err);
@@ -3044,6 +3079,23 @@ void rebuildTreeListing(AppState& a) {
     ++a.ed.treeRev;              // struktur berubah -> cache tree tidak valid
 }
 
+// Setelah undo/redo, snapshot arena bisa lebih kecil dan indeks lama menjadi
+// out-of-range. Bersihkan semua indeks turunan sebelum render berikutnya.
+void sanitizeEditorIndices(AppState& a) {
+    const size_t n = a.ed.doc.arena.size();
+    if (a.ed.pathIdx.empty()) a.ed.pathIdx.push_back(a.ed.doc.root);
+    std::vector<uint32_t> path{a.ed.doc.root};
+    for (uint32_t idx : a.ed.pathIdx)
+        if (idx < n && idx != a.ed.doc.root) path.push_back(idx);
+    a.ed.pathIdx = std::move(path);
+    a.breadcrumbPath.clear();
+    a.ed.selected = -1;
+    a.ed.clipIdx = n ? std::min(a.ed.clipIdx, (uint32_t)(n - 1)) : 0;
+    a.valueIdx = n ? std::min(a.valueIdx, (uint32_t)(n - 1)) : 0;
+    a.renameIdx = n ? std::min(a.renameIdx, (uint32_t)(n - 1)) : 0;
+    a.ed.addTarget = n ? std::min(a.ed.addTarget, (uint32_t)(n - 1)) : 0;
+}
+
 // ---- dialogs ----------------------------------------------------------------
 void openDialog(AppState& a, const std::string& title, const std::string& msg,
                 const std::string& pos, int posAct, const std::string& neg, int negAct,
@@ -3061,6 +3113,16 @@ void closeDialog(AppState& a) {
     a.dialogTargetIndex = -1;
     a.keypadOpen = false;
     a.keypadTarget.clear();
+    // Semua mode dialog ikut dibersihkan. Tanpa ini, menekan BACK pada
+    // editor nilai meninggalkan valueOpen=true, sehingga dialog Rename
+    // berikutnya menampilkan field nilai lama dan commit ke tag yang salah.
+    a.valueOpen = false;
+    a.valueIsArrayElement = false;
+    a.valueArrayElementIndex = 0;
+    a.addOpen = false;
+    a.renameOpen = false;
+    a.customKeyOpen = false;
+    a.addError.clear();
     endNativeTextInput();   // tutup keyboard bawaan bila sedang aktif
 }
 
@@ -3824,6 +3886,7 @@ ui::Node buildTree(AppState& a) {
     std::vector<int> widths;
     for (size_t k = 0; k < crumbPath.size(); ++k) {
         uint32_t idx = crumbPath[k];
+        if (k > 0 && idx >= d.arena.size()) break;   // snapshot undo bisa lebih pendek
         std::string label = (k == 0) ? "root"
                                      : (d.arena[idx].name.empty() ? "<unnamed>" : d.arena[idx].name);
         labels.push_back(label);
@@ -4070,6 +4133,14 @@ ui::Node buildFlat(AppState& a) {
     root.push_back(ui::text({area.x, a.h - 122, area.w, 18},
         "Total thickness: " + std::to_string(total) + " / 384",
         (total > 384) ? th.error : mutOf(a)));
+    // IME perangkat tidak mengirim A_KEY_ENTER, jadi sediakan tombol Apply
+    // yang terlihat saat ketebalan sedang diedit.
+    if (a.keypadTarget == "flatThickness" && a.keypadOpen) {
+        ui::Node apply = ui::button({a.w - 104, a.h - 158, 92, 26},
+            "Apply", th.primary, th.onPrimary, A_FLAT_APPLY);
+        apply.radius = 6;
+        root.push_back(apply);
+    }
     ui::Node addBtn = ui::button({area.x, a.h - 104, area.w, 44},
         "Add layer", th.primary, th.onPrimary, A_FLAT_ADD_LAYER);
     addBtn.radius = 8; addBtn.bold = true;
@@ -4146,8 +4217,12 @@ inline std::string tailFit(const std::string& s, int maxWidth) {
     if (gfx::fontTextWidth(s, 1) <= maxWidth) return s;
     const std::string mark = "\xE2\x80\xA6";  // …
     std::string out = s;
-    while (!out.empty() && gfx::fontTextWidth(mark + out, 1) > maxWidth)
-        out.erase(out.begin());
+    while (!out.empty() && gfx::fontTextWidth(mark + out, 1) > maxWidth) {
+        // Hapus satu code point UTF-8 penuh, bukan satu byte (mojibake).
+        size_t last = out.size() - 1;
+        while (last > 0 && (((unsigned char)out[last] & 0xC0) == 0x80)) --last;
+        out.erase(last);
+    }
     return mark + out;
 }
 
@@ -4246,13 +4321,15 @@ static std::vector<EntityMarker> scanMapMarkers() {
 static void loadMapMarkersAsync() {
     if (g_markersLoaded) return;
     g_markersLoaded = true;                     // claim the job (avoid duplicates)
-    appWorker().post([]() {
+    const uint64_t generation = g_mapGeneration.load(std::memory_order_acquire);
+    appWorker().post([generation]() {
         auto found = scanMapMarkers();
-        {
-            std::lock_guard<std::mutex> lk(g_markersMutex);
-            g_markerCount.store((int)found.size(), std::memory_order_release);
-            g_mapMarkers = std::move(found);
-        }
+        // World bisa sudah diganti saat scan selesai; jangan published marker
+        // world lama ke peta world baru.
+        if (generation != g_mapGeneration.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(g_markersMutex);
+        g_markerCount.store((int)found.size(), std::memory_order_release);
+        g_mapMarkers = std::move(found);
     });
 }
 
@@ -4694,6 +4771,12 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     canvas.setScale(a.scale > 0 ? a.scale : 1);
     canvas.clear(a.theme.background);
     ui::Node page = buildScreen(a);
+    // Rotasi/perubahan ukuran bisa membuat scrollY lama melewati viewport baru
+    // sampai baris hilang. Clamp di sini, bukan hanya saat gesture.
+    if (ui::Node* sc = ui::findScrollAt(page, a.w / 2, a.h / 2)) {
+        const int maxScroll = std::max(0, a.contentBottom - sc->rect.bottom());
+        a.scrollY = std::max(0, std::min(maxScroll, a.scrollY));
+    }
 
     // The screen is drawn first; modal layers are drawn afterwards and added to
     // the SAME hit-test tree, so what the user sees is exactly what they can
@@ -4797,7 +4880,6 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         dlgScroll.rect = {d.x, listTop, d.w, listViewH};
         dlgScroll.action = A_BLOCK;
         dlgScroll.user = 1;   // penanda: daftar opsi dialog, bukan list layar
-        mutRef.uiRoot->kids.push_back(dlgScroll);
 
         canvas.pushClip({d.x, listTop, d.w, listViewH});
         int optY = listTop - a.dialogListScroll;
@@ -4809,10 +4891,13 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
             b.rect.w = contentW;
             if (b.rect.bottom() >= listTop && b.rect.y <= listBottom) {
                 drawNode(canvas, a.theme, b, 1);
-                mutRef.uiRoot->kids.push_back(b);
+                // Anak dlgScroll: hit-test ikut ter-clip ke viewport daftar.
+                dlgScroll.kids.push_back(b);
             }
             optY += b.rect.h + 4;
         }
+        // Baris dimasukkan sebagai anak, jadi harus ditambahkan setelahnya.
+        mutRef.uiRoot->kids.push_back(dlgScroll);
         canvas.popClip();
         if (maxDlgScroll > 0) {
             // Scrollbar tipis di sisi kanan daftar.
@@ -4867,7 +4952,7 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
 
     // ---- progress dialog ----
     if (a.progressOpen) {
-        if (!a.dialog.open && !a.keypadOpen) addModalScrim();
+        if (!a.dialog.open) addModalScrim();
         // Tinggi mengikuti pesan yang dibungkus (path panjang tidak terpotong).
         const int msgH = std::min(120, gfx::wrappedTextHeight(a.progressMsg, a.w - 108, 1));
         const int dH = 78 + msgH;
@@ -4882,6 +4967,12 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         prog.kind = ui::Kind::Progress; prog.rect = {d.x + 14, d.bottom() - 30, d.w - 28, 12};
         prog.value = std::to_string(a.progressValue); prog.bg = a.theme.primary;
         drawNode(canvas, a.theme, prog, 1);
+        mutRef.uiRoot->kids.push_back(prog);
+        ui::Node progBlock;
+        progBlock.kind = ui::Kind::Panel;
+        progBlock.rect = d;
+        progBlock.action = A_BLOCK;
+        mutRef.uiRoot->kids.push_back(progBlock);   // modal barrier
         canvas.popClip();
     }
 
@@ -5053,6 +5144,10 @@ void setScreen(AppState& a, int s) {
     if (a.screen == s) return;
     a.screenStack.push_back(a.screen);
     a.screen = s;
+    // scrollY adalah offset global antar-layer; tanpa reset, membuka file
+    // dari browser yang tergulir menampilkan tree kosong di atas viewport.
+    a.scrollY = 0;
+    a.dialogListScroll = 0;
 }
 
 // Return to the app's home (world list) in ONE step from any screen.  The
@@ -5062,17 +5157,25 @@ void goHome(AppState& a) {
     if (a.screen == S_MAP) {
         ldbClose();
         clearMapCaches();
-        g_mapMarkers.clear();
-        g_markersLoaded = false;
-        g_markerCount.store(0);
+        {
+            std::lock_guard<std::mutex> lk(g_markersMutex);
+            g_mapMarkers.clear();
+            g_markersLoaded = false;
+            g_markerCount.store(0);
+        }
     }
     a.drawerOpen = false;
     a.menuOpen = false;
     a.keypadOpen = false;
-    a.dialog.open = false;
+    a.keypadTarget.clear();
+    a.dialog = ui::Dialog{};
+    a.valueOpen = false; a.addOpen = false; a.renameOpen = false;
+    a.customKeyOpen = false;
     a.screenStack.clear();
     a.scrollY = 0;
-    a.ed.selected = -1;
+    endNativeTextInput();
+    if (a.ed.dbBacked) ldbClose();   // jangan biarkan LOCK world lama
+    a.ed = EditorState{};            // hapus doc/undo/clip/filter/dirty
     a.mapSelection = false;
     a.screen = S_HOME;
     listWorlds(a);
@@ -5082,11 +5185,14 @@ void back(AppState& a) {
     // Modals close first, exactly like DrawerActivity's OnBackPressedCallback.
     if (a.drawerOpen) { a.drawerOpen = false; return; }
     if (a.dialog.open) { closeDialog(a); return; }
-    if (a.keypadOpen) { a.keypadOpen = false; endNativeTextInput(); return; }
+    if (a.keypadOpen) {
+        a.keypadOpen = false; a.keypadTarget.clear();
+        endNativeTextInput(); return;
+    }
     if (a.menuOpen) { a.menuOpen = false; return; }
     if (a.screen == S_HOME) { a.wantExit = true; return; }   // exit only from home
-    // Preserve unsaved edits with the reference wording; otherwise go home at once.
-    if (a.ed.dirty && (a.screen == S_TREE || a.screen == S_MAP)) {
+    // Preserve unsaved edits even after leaving the tree (e.g. via Help).
+    if (a.ed.dirty && a.ed.open) {
         openDialog(a, "Close NBT Editor",
                    "Are you sure you want to close this NBT editor? Any unsaved changes will be lost.",
                    "YES", A_HOME_CONFIRM, "NO", A_DIALOG_NEG);
@@ -5151,6 +5257,7 @@ void openKeypadForActive(AppState& a) {
     if (a.valueOpen)       openKeypad(a, "value", a.valueNumeric, a.valueText);
     else if (a.addOpen)    openKeypad(a, "addName", false, a.addName);
     else if (a.renameOpen) openKeypad(a, "renameName", false, a.renameName);
+    else if (a.customKeyOpen) openKeypad(a, "customKey", false, a.customKey);
     else if (a.ed.showSearch) openKeypad(a, "searchFilter", false, a.ed.filter);
 }
 
@@ -5166,8 +5273,22 @@ void snapshotUndo(AppState& a, const char* label) {
     u.label = label;
     u.arena = a.ed.doc.arena;
     u.root = a.ed.doc.root;
+    // Snapshot penuh bisa berpuluh MB pada world besar. Batasi total
+    // memori undo, bukan hanya jumlah entri (200 × 20 MB = OOM).
+    for (const auto& n : u.arena) {
+        u.bytes += sizeof(nbt::Node) + n.name.size() + n.s.size() +
+                   n.bytes.size() + n.longs.size() * sizeof(int64_t) +
+                   n.kids.size() * sizeof(uint32_t);
+    }
     a.ed.undoStack.push_back(std::move(u));
-    if (a.ed.undoStack.size() > 200) a.ed.undoStack.erase(a.ed.undoStack.begin());
+    constexpr size_t kUndoBudget = 24u * 1024u * 1024u;
+    size_t total = 0;
+    for (const auto& e : a.ed.undoStack) total += e.bytes;
+    while (a.ed.undoStack.size() > 1 &&
+           (total > kUndoBudget || a.ed.undoStack.size() > 200)) {
+        total -= a.ed.undoStack.front().bytes;
+        a.ed.undoStack.erase(a.ed.undoStack.begin());
+    }
     a.ed.redoStack.clear();
 }
 
@@ -5374,6 +5495,13 @@ inline std::vector<ui::Node> buildDialogBody(AppState& a, int contentW, int& out
         if (!a.addError.empty())
             add(text({0, 0, contentW, 18}, a.addError, th.error));
     }
+    // --- custom LevelDB key ------------------------------------------------
+    else if (a.customKeyOpen) {
+        Node f = field({0, 0, contentW, 32}, "Database key", a.customKey,
+                       A_KEY_OPEN, false);
+        f.bg = th.background; f.border = th.outline; f.borderW = 1;
+        add(f);
+    }
 
     outHeight = body.empty() ? 0 : y - 8;   // trailing gap removed
     return body;
@@ -5482,9 +5610,11 @@ void openValueEditor(AppState& a, uint32_t idx) {
     a.valueError.clear();
     switch (n.type) {
         case nbt::Type::String:    a.valueText = n.s; break;
-        case nbt::Type::Float:
+        case nbt::Type::Float: {
+            // %g hanya 6 digit: membuka lalu SAVE mengubah nilai secara permanen.
+            char b[64]; std::snprintf(b, sizeof b, "%.9g", (double)(float)n.d); a.valueText = b; break; }
         case nbt::Type::Double: {
-            char b[40]; std::snprintf(b, sizeof b, "%g", n.d); a.valueText = b; break; }
+            char b[64]; std::snprintf(b, sizeof b, "%.17g", n.d); a.valueText = b; break; }
         default:                   a.valueText = std::to_string(n.i); break;
     }
     a.dialog.open = true;
@@ -5604,6 +5734,10 @@ void commitAdd(AppState& a) {
     nbt::Type targetType = a.ed.doc.arena[cur].type;
 
     if (nbt::isList(targetType)) {
+        // List kosong bisa bertipe TAG_End; menambah elemen End membuat
+        // dokumen gagal validasi saat disimpan. Naikkan ke Byte.
+        if (a.ed.doc.arena[cur].elemType == nbt::Type::End)
+            a.ed.doc.arena[cur].elemType = nbt::Type::Byte;
         snapshotUndo(a, "add list element");
         nbt::Node n; n.type = a.ed.doc.arena[cur].elemType;
         a.ed.doc.arena[cur].kids.push_back((uint32_t)a.ed.doc.arena.size());
@@ -5732,7 +5866,9 @@ inline bool dispatchHit(AppState& a, const ui::Node& hit, bool longPress) {
     // a keypad key carries the pressed character in .index (audit B4: the
     // dispatcher has to copy it out, otherwise nothing is ever typed)
     if (hit.action == A_KEY_TAP) a.lastKeyPressed = ui::keyCharOf(hit);
-    int act = longPress ? hit.actionLong : hit.action;
+    // Jika tombol tidak punya aksi long-press, jangan telan tapnya —
+    // perangkat lambat bisa membuat hold >480 ms secara tidak sengaja.
+    int act = (longPress && hit.actionLong) ? hit.actionLong : hit.action;
     if (!act) return false;
     // any action closes the overflow menu (the menu items carry the
     // real action ids, so they keep working)
@@ -5799,7 +5935,10 @@ static void enterWorldEditor(AppState& a, const WorldInfo& w) {
     ldbClose();
     ldbOpen(w.folder);
     clearMapCaches();
-    g_mapMarkers.clear(); g_markersLoaded = false; g_markerCount.store(0);
+    {
+        std::lock_guard<std::mutex> lk(g_markersMutex);
+        g_mapMarkers.clear(); g_markersLoaded = false; g_markerCount.store(0);
+    }
     setScreen(a, S_MAP);
     a.drawerOpen = false;         // user opens the aside by swiping (DrawerLayout)
 }
@@ -5892,28 +6031,40 @@ static void openDbKeyEditor(AppState& a, const std::string& dbkeyStr) {
     appWorker().post([&a, dbkeyStr]() {
         std::vector<uint8_t> dbkey(dbkeyStr.begin(), dbkeyStr.end());
         std::vector<uint8_t> raw = ldbGet(dbkey);
+        std::string errMsg;
+        bool haveDoc = false;
+        nbt::Document doc;
+        bool hadHeader = false;
+        // Parsing multi-MB TIDAK boleh di bawah g_stateMutex: render thread
+        // mengunci mutex yang sama tiap frame dan akan membeku (ANR).
+        if (!raw.empty()) {
+            nbt::ParseOptions opt;
+            auto r = nbt::parseBytes(raw.data(), raw.size(), dbkeyStr, opt);
+            if (!r.ok()) {
+                opt.skipHeader = true; opt.strictHeader = false;
+                r = nbt::parseBytes(raw.data(), raw.size(), dbkeyStr, opt);
+            }
+            if (r.ok()) {
+                doc = std::move(r.value);
+                hadHeader = doc.hasLevelDatHeader;
+                haveDoc = true;
+            }
+        }
         std::lock_guard<std::mutex> lk(g_stateMutex);
-        if (raw.empty()) {
-            pushToast(a, "No NBT data found.", a.theme.onSurfaceMuted);
-            return;
-        }
-        nbt::ParseOptions opt;
-        auto r = nbt::parseBytes(raw.data(), raw.size(), dbkeyStr, opt);
-        if (!r.ok()) {
-            opt.skipHeader = true; opt.strictHeader = false;
-            r = nbt::parseBytes(raw.data(), raw.size(), dbkeyStr, opt);
-        }
-        if (!r.ok()) {
-            pushToast(a, "No NBT data found.", a.theme.error);
+        if (!haveDoc) {
+            pushToast(a, "No NBT data found.", errMsg.empty()
+                      ? a.theme.onSurfaceMuted : a.theme.error);
             return;
         }
         a.ed = EditorState{};
-        a.ed.doc = std::move(r.value);
+        a.ed.doc = std::move(doc);
         a.ed.path = dbkeyStr;
         a.ed.open = true;
         a.ed.dbBacked = true;        // Save harus ldbPut(key), bukan file
+        a.ed.levelDat = hadHeader;   // jangan buang header saat save-back
         a.ed.dbKey = std::move(dbkey);
         a.ed.pathIdx = {a.ed.doc.root};
+        a.scrollY = 0;
         setScreen(a, S_TREE);
     });
 }
@@ -6090,6 +6241,26 @@ inline void handleAction(AppState& a, int act) {
             closeDialog(a);
             openDbKeyEditor(a, chosen);
             break; }
+        case A_CUSTOM_KEY_OK: {
+            std::string chosen = gfx::trim(a.customKey);
+            if (chosen.empty()) {
+                pushToast(a, "Enter a database key", a.theme.error);
+                break;
+            }
+            closeDialog(a);
+            openDbKeyEditor(a, chosen);
+            break; }
+        case A_FLAT_APPLY: {
+            int64_t v = a.flatDraft.empty() ? 0 : std::atoll(a.flatDraft.c_str());
+            if (v <= 0 || v > 384)
+                pushToast(a, "Thickness must be 1..384", a.theme.error);
+            else if (a.ed.selected >= 0 && a.ed.selected < (int)a.flatLayers.size()) {
+                a.flatLayers[a.ed.selected].count = v;
+                pushToast(a, "Thickness updated", a.theme.success);
+            }
+            a.keypadOpen = false; a.keypadTarget.clear();
+            endNativeTextInput();
+            break; }
         case A_NAV_CHANGE_WORLD:
             // Reference: closes the world and returns to MainActivity (home).
             a.drawerOpen = false;
@@ -6130,9 +6301,14 @@ inline void handleAction(AppState& a, int act) {
                 break;
             }
             if (act == A_NAV_CUSTOM) {
+                // Sebelumnya dialog ini tidak punya field, OK membuka dialog
+                // yang sama terus — fitur benar-benar tidak bisa dipakai.
+                a.customKeyOpen = true;
+                a.customKey.clear();
                 openDialog(a, "Custom NBT Key",
                            "Enter the database key to view its NBT data:",
-                           "OK", A_NAV_CUSTOM, "CANCEL", A_DIALOG_NEG);
+                           "OK", A_CUSTOM_KEY_OK, "CANCEL", A_DIALOG_NEG);
+                openKeypad(a, "customKey", false, "");
                 break;
             }
             // AutonomousEntities / Overworld can be several MB.  Reading and
@@ -6261,9 +6437,12 @@ inline void handleAction(AppState& a, int act) {
             a.pickerPending = false;
             a.pickerPath.clear(); a.pickerName.clear();
             if (mode == PICK_IMPORT_WORLD) a.importing = false;
+            if (result == 0) {   // Activity.RESULT_CANCELED
+                pushToast(a, "Selection cancelled", a.theme.onSurfaceMuted);
+                break;
+            }
             if (result != kPickerOk || path.empty()) {
-                pushToast(a, path.empty() ? "Could not read the selected file" : "Selection cancelled",
-                          a.theme.onSurfaceMuted);
+                pushToast(a, "Could not read the selected file", a.theme.error);
                 break;
             }
             if (mode == PICK_OPEN_NBT) {
@@ -6311,7 +6490,7 @@ inline void handleAction(AppState& a, int act) {
                     if (fs::is_directory(p)) {
                         target = joinPath(p, baseName(a.ed.path.empty() ? "untitled.dat" : a.ed.path));
                     }
-                    if (saveDocument(a, target, err)) {
+                    if (saveDocument(a, target, err, /*explicitTarget*/ true)) {
                         a.ed.path = target;
                         pushToast(a, "Saved to " + target, a.theme.success);
                         addRecent(a, target);
@@ -6621,7 +6800,7 @@ inline void handleAction(AppState& a, int act) {
                 if (a.ed.redoStack.size() > 200) a.ed.redoStack.erase(a.ed.redoStack.begin());
                 a.ed.doc.arena = u.arena;
                 a.ed.doc.root = u.root;
-                a.ed.selected = -1;
+                sanitizeEditorIndices(a);
                 a.ed.dirty = true;
                 rebuildTreeListing(a);
                 pushToast(a, "Undid " + u.label, a.theme.onSurfaceMuted);
@@ -6638,7 +6817,7 @@ inline void handleAction(AppState& a, int act) {
                 a.ed.undoStack.push_back(std::move(current));
                 a.ed.doc.arena = r.arena;
                 a.ed.doc.root = r.root;
-                a.ed.selected = -1;
+                sanitizeEditorIndices(a);
                 a.ed.dirty = true;
                 rebuildTreeListing(a);
                 pushToast(a, "Redid " + r.label, a.theme.onSurfaceMuted);
@@ -6655,6 +6834,7 @@ inline void handleAction(AppState& a, int act) {
             a.scrollY = 0;
             a.keypadOpen = false;
             a.keypadTarget.clear();
+            endNativeTextInput();
             rebuildTreeListing(a);
             break;
 
@@ -6673,10 +6853,7 @@ inline void handleAction(AppState& a, int act) {
             commitValue(a);
             break;
         case A_VALUE_CANCEL:
-            a.valueOpen = false;
-            a.valueIsArrayElement = false;
-            a.valueArrayElementIndex = 0;
-            closeDialog(a);
+            closeDialog(a);   // juga menutup IME & membersihkan semua mode
             break;
         case A_TREE_ADD_DONE:
             commitAdd(a);
@@ -6786,21 +6963,16 @@ inline void handleAction(AppState& a, int act) {
                 // value editor / add tag / rename dialogs own their own buttons
                 if (a.valueOpen) {
                     if (ok) commitValue(a);
-                    else {
-                        a.valueOpen = false;
-                        a.valueIsArrayElement = false;
-                        a.valueArrayElementIndex = 0;
-                        a.dialog = ui::Dialog{};
-                    }
+                    else closeDialog(a);
                     break;
                 }
                 if (a.addOpen) {
                     if (ok) commitAdd(a);
-                    else { a.addOpen = false; a.dialog = ui::Dialog{}; }
+                    else closeDialog(a);
                     break;
                 }
                 if (a.renameOpen && ok) commitRename(a);
-                else if (a.renameOpen) { a.renameOpen = false; a.dialog = ui::Dialog{}; break; }
+                else if (a.renameOpen) { closeDialog(a); break; }
                 if (a.pendingEdit && ok) {
                     // confirmed: open the selected world
                     a.pendingEdit = false;
@@ -6926,6 +7098,10 @@ inline void handleAction(AppState& a, int act) {
                 commitAdd(a);
             } else if (a.renameOpen) {
                 commitRename(a);
+            } else if (a.customKeyOpen && !gfx::trim(a.customKey).empty()) {
+                std::string chosen = gfx::trim(a.customKey);
+                closeDialog(a);
+                openDbKeyEditor(a, chosen);
             } else if (a.keypadTarget == "flatThickness") {
                 int64_t v = a.flatDraft.empty() ? 0 : std::atoll(a.flatDraft.c_str());
                 if (v > 0 && a.ed.selected >= 0 && a.ed.selected < (int)a.flatLayers.size())
@@ -7104,7 +7280,17 @@ static int looperInputCallback(int /*fd*/, int /*events*/, void*) {
         } else {
             // Key events share the queue but use KeyEvent accessors.  Let the
             // IME pre-dispatch first; if it consumed the event, abandon it.
-            if (AInputQueue_preDispatchEvent(q, ev) != 0) return 1;
+            if (AInputQueue_preDispatchEvent(q, ev) != 0) {
+                // Jangan buang motion event yang sudah terkumpul dalam batch
+                // hanya karena satu key event dikonsumsi IME.
+                if (!batch.empty()) {
+                    std::lock_guard<std::mutex> lk(g_eventMutex);
+                    g_events.insert(g_events.end(), batch.begin(), batch.end());
+                    batch.clear();
+                }
+                AInputQueue_finishEvent(q, ev, 1);
+                return 1;
+            }
             int keyCode = AKeyEvent_getKeyCode(ev);
             int keyAction = AKeyEvent_getAction(ev);
             if (keyCode == AKEYCODE_BACK) {
@@ -7437,6 +7623,10 @@ void Java_com_nbteditor_FilePickerActivity_onFilePicked(
     wakeRender();
 }
 
+// Cache app class pada thread utama; dipakai semua jembatan JNI (termasuk
+// write-back SAF) supaya tidak FindClass dari thread ter-attach.
+static jclass g_appActivityClass = nullptr;
+
 // Write bytes back to the SAF document the user picked.
 bool writePickedFile(const std::string& uri, const std::vector<uint8_t>& bytes) {
     ANativeActivity* act = g_plat.activity.load(std::memory_order_acquire);
@@ -7450,7 +7640,7 @@ bool writePickedFile(const std::string& uri, const std::vector<uint8_t>& bytes) 
     } else if (rc != JNI_OK) return false;
     bool ok = false;
     do {
-        jclass cls = env->FindClass("com/nbteditor/FilePickerActivity");
+        jclass cls = g_appActivityClass;
         if (!cls) break;
         jmethodID m = env->GetStaticMethodID(cls, "writeBytes",
                               "(Ljava/lang/String;[B)Z");
@@ -7468,11 +7658,9 @@ bool writePickedFile(const std::string& uri, const std::vector<uint8_t>& bytes) 
     return ok;
 }
 
-// Class lookup must happen on the JVM-attached main thread during onCreate;
+// Class lookup happens on the JVM-attached main thread during onCreate;
 // attached native threads cannot resolve app classes reliably and ART crashes
 // inside GetStaticMethodID when handed a stale/borrowed jclass.
-static jclass g_appActivityClass = nullptr;
-
 static void initAppActivityClass(ANativeActivity* act) {
     // ANativeActivity.clazz is the live NativeActivity *instance* (despite the
     // misleading name). GetObjectClass on it needs no class-loader lookup.
@@ -7537,6 +7725,8 @@ void beginNativeTextInput(AppState& a) {
         initial = a.addName; a.keypadTarget = "addName";
     } else if (a.renameOpen) {
         initial = a.renameName; a.keypadTarget = "renameName";
+    } else if (a.customKeyOpen) {
+        initial = a.customKey; a.keypadTarget = "customKey";
     } else if (a.keypadTarget == "flatThickness") {
         initial = a.flatDraft; numeric = true;
     } else if (a.ed.showSearch) {
@@ -7606,17 +7796,26 @@ extern "C" __attribute__((visibility("default")))
 void Java_com_nbteditor_MainActivity_onNativeTextChanged(JNIEnv* env, jclass, jstring s) {
     if (!s) return;
     const char* chars = env->GetStringUTFChars(s, nullptr);
-    if (!chars) return;
+    if (!chars) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return;
+    }
     const std::string text(chars);
     env->ReleaseStringUTFChars(s, chars);
     std::lock_guard<std::mutex> lk(g_stateMutex);
     AppState& a = g_state;
+    // IME bisa mengirim composing text setelah BACK/DONE menutup field.
+    // Jangan timpa buffer yang sudah tidak aktif.
+    if (!a.keypadOpen) return;
     if (a.valueOpen)          a.valueText = text;
     else if (a.addOpen)       a.addName = text;
     else if (a.renameOpen)    a.renameName = text;
+    else if (a.customKeyOpen) a.customKey = text;
     else if (a.keypadTarget == "flatThickness") a.flatDraft = text;
     else if (a.keypadTarget == "searchFilter") {
         a.ed.filter = text;
+        a.ed.selected = -1;          // indeks baris lama tidak relevan lagi
+        a.scrollY = 0;
         ++a.ed.treeRev;              // hasil pencarian harus segar
     }
 }
@@ -7652,6 +7851,7 @@ static void dispatchPickerResult(AppState& a) {
 extern "C" __attribute__((visibility("default")))
 jboolean Java_com_nbteditor_MainActivity_onBackPressedNative(JNIEnv*, jclass) {
     LOGI("JAVA back forwarded to native");
+    if (!g_plat.running.load(std::memory_order_acquire)) return JNI_FALSE;
     g_backRequested.store(true, std::memory_order_release);
     wakeRender();
     return JNI_TRUE;
@@ -8008,6 +8208,10 @@ static void dispatchTouch(AppState& a) {
             if (a.touchAxis == kTouchAxisVertical) {
                 if (!a.touchInBreadcrumb && a.uiRoot) {
                     if (ui::Node* sc2 = ui::findScrollAt(*a.uiRoot, ex, ey)) {
+                        // Modal aktif: hanya daftar opsi dialog yang boleh
+                        // digulir. List di balik scrim tidak boleh bergeser.
+                        if (sc2->user != 1 &&
+                            (a.dialog.open || a.keypadOpen || a.progressOpen)) continue;
                         int scrollDelta = axisJustLocked ? (a.touchStartY - ey) : dy;
                         if (sc2->user == 1) {
                             // Daftar opsi dialog modal: gulir daftar, bukan layar.
@@ -11522,6 +11726,98 @@ static ui::Node buildKeypadResult(AppState& a) {
               " keys=" + std::to_string(s.playerKeys.size()) +
               " rows=" + std::to_string(s.dialog.body.size()) +
               " actions=" + std::to_string(actions ? 1 : 0));
+    }
+
+    // M62: closeDialog harus membersihkan semua mode, bukan hanya ui::Dialog.
+    {
+        AppState s = makeState(360, 780);
+        s.valueOpen = true; s.addOpen = true; s.renameOpen = true;
+        s.customKeyOpen = true; s.keypadOpen = true; s.keypadTarget = "value";
+        s.dialog.open = true;
+        closeDialog(s);
+        const bool cleared = !s.valueOpen && !s.addOpen && !s.renameOpen &&
+                             !s.customKeyOpen && !s.keypadOpen && s.keypadTarget.empty() &&
+                             !s.dialog.open;
+        check(cleared, "M62 closeDialog clears every editor mode",
+              "value=" + std::to_string(s.valueOpen ? 1 : 0) +
+              " rename=" + std::to_string(s.renameOpen ? 1 : 0));
+    }
+
+    // M63: undo setelah arena menyusut tidak boleh menyisakan indeks OOB.
+    {
+        AppState s = makeState(360, 780);
+        s.ed.doc = newRootCompound();
+        s.ed.pathIdx = {s.ed.doc.root, 1, 7};
+        s.breadcrumbPath = {0, 2, 7};
+        s.valueIdx = 7; s.renameIdx = 7;
+        s.ed.clipIdx = 9; s.ed.addTarget = 9;
+        s.ed.doc.arena.resize(2);          // snapshot undo lebih pendek
+        sanitizeEditorIndices(s);
+        const bool safe = s.ed.pathIdx.size() == 2 &&
+                          s.ed.pathIdx[1] < s.ed.doc.arena.size() &&
+                          s.valueIdx < s.ed.doc.arena.size() &&
+                          s.renameIdx < s.ed.doc.arena.size() &&
+                          s.ed.clipIdx < s.ed.doc.arena.size();
+        check(safe, "M63 undo sanitizes stale indices",
+              "path=" + std::to_string(s.ed.pathIdx.size()));
+    }
+
+    // M64: Float/Double tidak berubah hanya karena dibuka-lalu-SAVE.
+    {
+        AppState s = makeState(360, 780);
+        s.ed.doc = newRootCompound();
+        for (nbt::Type t : {nbt::Type::Float, nbt::Type::Double}) {
+            nbt::Node n; n.type = t; n.name = t == nbt::Type::Float ? "f" : "d";
+            n.d = 1.23456789012345;
+            uint32_t idx = (uint32_t)s.ed.doc.arena.size();
+            s.ed.doc.arena.push_back(std::move(n));
+            s.ed.doc.arena[s.ed.doc.root].kids.push_back(idx);
+            openValueEditor(s, idx);
+            s.valueIdx = idx;
+            commitValue(s);
+        }
+        // Float hanya punya ~7digit: 9digit teks cukup untuk putaran yang
+        // sama, toleransi 1e-6 sudah jauh lebih ketat dari presisi float.
+        const bool fOk = std::abs(s.ed.doc.arena[1].d - (double)(float)1.23456789012345) < 1e-6;
+        const bool dOk = std::abs(s.ed.doc.arena[2].d - 1.23456789012345) < 1e-12;
+        check(fOk && dOk, "M64 float/double keep precision on round trip",
+              "f=" + std::to_string(s.ed.doc.arena[1].d) +
+              " d=" + std::to_string(s.ed.doc.arena[2].d) +
+              " ft=" + s.valueText);
+    }
+
+    // M65: elemen baru pada TAG_List kosong tidak bertipe TAG_End.
+    {
+        AppState s = makeState(360, 780);
+        s.ed.doc = newRootCompound();
+        nbt::Node list; list.type = nbt::Type::List; list.name = "l";
+        list.elemType = nbt::Type::End;
+        uint32_t li = (uint32_t)s.ed.doc.arena.size();
+        s.ed.doc.arena.push_back(std::move(list));
+        s.ed.doc.arena[s.ed.doc.root].kids.push_back(li);
+        s.ed.addTarget = li; s.ed.addTargetSet = true;
+        s.addOpen = true; s.addName = "x"; s.addListMode = 1;
+        commitAdd(s);
+        const bool ok = s.ed.doc.arena[li].elemType != nbt::Type::End &&
+                        s.ed.doc.arena[li].kids.size() == 1;
+        check(ok, "M65 empty list add uses valid element type",
+              "elem=" + std::to_string((int)s.ed.doc.arena[li].elemType));
+    }
+
+    // M66: "Open Custom NBT" benar-benar punya field input.
+    {
+        AppState s = makeState(360, 780);
+        s.screen = S_MAP;
+        s.customKeyOpen = true;
+        s.customKey = "Overworld";
+        s.dialog.open = true; s.dialog.title = "Custom NBT Key";
+        int h = 0;
+        auto body = buildDialogBody(s, 300, h);
+        const bool hasField = std::any_of(body.begin(), body.end(),
+            [](const ui::Node& n) { return n.kind == ui::Kind::Field &&
+                                           n.action == A_KEY_OPEN; });
+        check(hasField, "M66 custom NBT dialog has an input field",
+              "rows=" + std::to_string(body.size()));
     }
 
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);

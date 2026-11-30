@@ -44,13 +44,9 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Terima file .nbt/.dat dari aplikasi lain -->
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="application/octet-stream" />
-                <data android:mimeType="text/plain" />
-            </intent-filter>
+            <!-- "Open with" tidak didukung: NativeActivity tidak membaca
+                 activity->intent, jadi filter VIEW hanya menyesatkan dan
+                 menerima input tidak tepercaya. Pakai menu Open NBT file (SAF). -->
         </activity>
 
         <!-- Menyerahkan file .mcworld sementara (external-files) ke Minecraft.

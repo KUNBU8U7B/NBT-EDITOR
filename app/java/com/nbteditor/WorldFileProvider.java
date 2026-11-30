@@ -58,14 +58,10 @@ public class WorldFileProvider extends ContentProvider {
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
         File f = fileFor(uri);
         if (!f.isFile()) throw new FileNotFoundException(f.getAbsolutePath());
-        // FileProvider mendukung mode "r"/"rw"/"w"; hand-off hanya butuh baca.
-        int flags = ParcelFileDescriptor.MODE_READ_ONLY;
-        if (mode != null && !mode.startsWith("r")) {
-            flags = ParcelFileDescriptor.MODE_READ_WRITE;
-            if (mode.startsWith("w")) flags |= ParcelFileDescriptor.MODE_CREATE |
-                                               ParcelFileDescriptor.MODE_TRUNCATE;
-        }
-        return ParcelFileDescriptor.open(f, flags);
+        // Provider ini hanya untuk hand-off: tidak pernah izinkan tulis/truncate.
+        if (mode != null && !mode.startsWith("r"))
+            throw new FileNotFoundException("write not supported");
+        return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
     }
 
     @Override

@@ -28,6 +28,12 @@ public class MainActivity extends NativeActivity {
         return FilePickerActivity.openInMinecraft(fileName);
     }
 
+    /** Jembatan write-back SAF. Dipanggil lewat class ref yang di-cache di
+     *  onCreate — FindClass dari thread native tidak aman di OEM ROM. */
+    public static boolean writeBytes(String uri, byte[] bytes) {
+        return FilePickerActivity.writeBytes(uri, bytes);
+    }
+
     /** Diteruskan dari EditText transparan (keyboard bawaan perangkat). */
     public static native void onNativeTextChanged(String text);
 
@@ -69,7 +75,7 @@ public class MainActivity extends NativeActivity {
     protected void onDestroy() {
         // Tutup keyboard sebelum Activity hilang; mencegah IME mengirim teks
         // ke native setelah state dibebaskan.
-        NativeTextInput.end();
+        NativeTextInput.detach();
         super.onDestroy();
     }
 }

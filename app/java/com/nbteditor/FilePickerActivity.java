@@ -60,6 +60,7 @@ public class FilePickerActivity extends Activity {
     }
 
     private int mode = MODE_IMPORT_WORLD;
+    private static boolean sLaunched = false;
     private static String sUri = "";
     static Context sContext = null;
 
@@ -82,6 +83,9 @@ public class FilePickerActivity extends Activity {
     public static int openInMinecraft(String fileName) {
         Context ctx = sContext;
         if (ctx == null || fileName == null || fileName.isEmpty()) return MC_BAD_FILE;
+        // Jangan izinkan nama melakukan path traversal keluar dari external files.
+        if (fileName.contains("/") || fileName.contains("\\") || fileName.contains("..") ||
+            !fileName.equals(WorldFileProvider.EXPORT_NAME)) return MC_BAD_FILE;
         try {
             // Referensi memakai getExternalFilesDir(null)/export.mcworld.
             // File di app-specific external storage bisa dibaca FileProvider
@@ -131,6 +135,9 @@ public class FilePickerActivity extends Activity {
         super.onCreate(savedInstanceState);
         sContext = getApplicationContext();
         mode = getIntent().getIntExtra(EXTRA_MODE, MODE_IMPORT_WORLD);
+        // Activity bisa dibuat ulang (rotasi/perubahan font) saat picker
+        // terbuka. Jangan meluncurkan chooser kedua dan mengantri result yatim.
+        if (savedInstanceState != null && savedInstanceState.getBoolean("launched", false)) return;
 
         // Device file manager. OPEN_DOCUMENT (instead of GET_CONTENT) also grants
         // write access, so "Open NBT file" can save back to the original file.
@@ -150,12 +157,20 @@ public class FilePickerActivity extends Activity {
         try {
             startActivityForResult(Intent.createChooser(pick, "Select a .mcworld file"),
                                    REQUEST_PICK);
+            sLaunched = true;
         } catch (Throwable t) {
             // No file manager installed / chooser failed: report cancellation
             // so the native side never stays stuck in a progress state.
             deliver(RESULT_CANCELED, "", "", "");
             finish();
         }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean("launched", sLaunched);
+        outState.putInt("mode", mode);
     }
 
     @Override
@@ -178,10 +193,15 @@ public class FilePickerActivity extends Activity {
                 if (!dir.exists() && !dir.mkdirs()) {
                     dir = getCacheDir();
                 }
-                File out = new File(dir, "pick_" + System.currentTimeMillis()
-                                    + safeExtension(name));
-                copyTo(uri, out);
-                path = out.getAbsolutePath();
+                // createTempFile menjamin nama unik (dua pick dalam satu
+                // milidetik tidak saling menimpa).
+                File out = File.createTempFile("pick_", safeExtension(name), dir);
+                if (!copyTo(uri, out) || out.length() == 0) {
+                    if (!out.delete()) out.deleteOnExit();
+                    path = "";
+                } else {
+                    path = out.getAbsolutePath();
+                }
             } catch (Throwable t) {
                 path = "";
             }
@@ -221,14 +241,17 @@ public class FilePickerActivity extends Activity {
         return name;
     }
 
-    private void copyTo(Uri uri, File out) throws IOException {
-        try (InputStream in = getContentResolver().openInputStream(uri);
-             OutputStream os = new FileOutputStream(out)) {
-            if (in == null) throw new IOException("Cannot read " + uri);
+    private boolean copyTo(Uri uri, File out) throws IOException {
+        InputStream in = getContentResolver().openInputStream(uri);
+        if (in == null) return false;   // jangan buat file kosong lebih dulu
+        try (OutputStream os = new FileOutputStream(out)) {
             byte[] buf = new byte[16384];
             int n;
             while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+        } finally {
+            in.close();
         }
+        return true;
     }
 
     /** Keep the real extension (mcworld, mctemplate, dat …) but strip anything unsafe. */

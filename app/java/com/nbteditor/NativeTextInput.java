@@ -8,6 +8,7 @@ import android.text.TextWatcher;
 import android.widget.EditText;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
@@ -32,6 +33,29 @@ public final class NativeTextInput {
         sActivity = activity;
     }
 
+    /** Hapus view lama saat Activity dihancurkan/dibuat ulang (rotasi, process death). */
+    public static void detach() {
+        final Activity activity = sActivity;
+        sActivity = null;
+        if (activity == null) return;
+        activity.runOnUiThread(new Runnable() {
+            @Override public void run() {
+            try {
+                if (sEdit != null) {
+                    InputMethodManager imm = (InputMethodManager)
+                            activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) imm.hideSoftInputFromWindow(sEdit.getWindowToken(), 0);
+                    if (sWatcher != null) sEdit.removeTextChangedListener(sWatcher);
+                    ViewParent p = sEdit.getParent();
+                    if (p instanceof ViewGroup) ((ViewGroup) p).removeView(sEdit);
+                }
+            } catch (Throwable ignored) { }
+            sEdit = null;
+            sWatcher = null;
+            }
+        });
+    }
+
     public static void begin(String initial, boolean numeric, boolean multiline) {
         final Activity activity = sActivity;
         if (activity == null) return;
@@ -40,6 +64,17 @@ public final class NativeTextInput {
         activity.runOnUiThread(new Runnable() {
             @Override public void run() {
             try {
+                // Activity bisa dibuat ulang (rotasi/process death). EditText
+                // lama masih menempel ke Window yang sudah mati — IME tidak
+                // akan pernah muncul. Buat ulang bila konteksnya berbeda.
+                if (sEdit != null && sEdit.getContext() != activity) {
+                    try {
+                        if (sWatcher != null) sEdit.removeTextChangedListener(sWatcher);
+                        ViewParent p = sEdit.getParent();
+                        if (p instanceof ViewGroup) ((ViewGroup) p).removeView(sEdit);
+                    } catch (Throwable ignored) { }
+                    sEdit = null; sWatcher = null;
+                }
                 if (sEdit == null) {
                     sEdit = new EditText(activity);
                     sEdit.setBackgroundColor(Color.TRANSPARENT);
@@ -70,7 +105,9 @@ public final class NativeTextInput {
                 sEdit.setImeOptions(isMultiline ? EditorInfo.IME_ACTION_NONE
                                                 : EditorInfo.IME_ACTION_DONE);
                 sEdit.setText(text);
-                sEdit.setSelection(sEdit.length());
+                // Pilih semua isi awal: mengetik mengganti nilai lama, bukan
+                // menempel di belakangnya (mis. "2" + "5" -> "25").
+                sEdit.setSelection(0, sEdit.length());
                 sEdit.addTextChangedListener(sWatcher);
                 sEdit.setVisibility(View.VISIBLE);
                 sEdit.requestFocus();
