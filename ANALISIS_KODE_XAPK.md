@@ -7300,6 +7300,13 @@ Kode `DrawerActivity`:
 
 **STATUS (v1.7.15): hand-off MCPE mengikuti smali referensi `androidx/activity/f.smali`** — ACTION_VIEW dipaksa ke paket `com.mojang.minecraftpe` (tanpa chooser), MIME `application/x-mcworld`, grant baca eksplisit, `<queries>` untuk API 30+, dan status sukses hanya setelah penerima menerima Intent. File tetap di cache privat (`getCacheDir()/mcworld/`), bukan Download. Drag Show Map memakai centre `double` (fraksi blok tidak dibuang), wrapping teks memakai satu `gfx::wrapText()` + tinggi dari jumlah baris. Detail lengkap: `DOKUMENTASI.md` §18.
 
+**STATUS (v1.7.27): kursor teks + perbaikan layout.** Field Edit/Search menampilkan kursor
+berkedip 2 Hz di akhir teks yang terlihat (single-line ellipsis & multiline wrap). Dialog opsi
+panjang kini scrollable & hit-test ter-clip; tree indent dibatasi 5 level; Home/Worlds menyisipkan
+ruang FAB; Help dibungkus & heading eksplisit; ellipsis/tail-fit diterapkan ke judul, path, dan
+nama; breadcrumb diukur dengan `fontTextWidth`; overflow menu scrollable; legenda peta menangkap
+tap. Detail `DOKUMENTASI.md` §27, panduan `PANDUAN_PENGGUNAAN.md`. Tes host 64/64 + 95/95.
+
 **STATUS (v1.7.26): import MCPE terverifikasi di perangkat.** Akar kegagalan bukan Intent, melainkan
 ZIP: `compress2()` (zlib) ditulis sebagai method 8 (raw deflate) sehingga rusak di reader MCPE,
 tanggal DOS `1980-00-00`, dan file runtime `LOCK`/`LOG` ikut ter-zip. Sekarang raw deflate

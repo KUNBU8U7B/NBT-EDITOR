@@ -9992,6 +9992,48 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 27. Kursor teks & perbaikan layout lintas layar (patch 1.7.27)
+
+Permintaan: "saat mengedit tag ada kursor teksnya", "UI tidak sejajar, kurang interaktif, dan
+keluar dari wilayahnya".
+
+#### 27.1 Kursor teks
+- `g_caretActive` / `g_caretOn` di-set di `renderFrame()` dari `a.keypadOpen` dan `a.nowMs`
+  (kedip 2 Hz). `drawNode()` menggambar garis vertikal 2 dp setelah teks yang terlihat.
+- Field single-line memakai `ellipsizeForWidth()` agar kursor mengikuti teks yang benar-benar
+  terlihat. Field multiline mengunci kursor ke baris terakhir hasil `gfx::wrapText()` dengan
+  origin `r.y+16` (sebelumnya kursor jatuh di bawah field).
+- Search field juga mendapat kursor saat IME aktif.
+
+#### 27.2 Perbaikan layout (audit lintas layar)
+1. **Dialog**: daftar opsi (`a.dialog.body`) kini memakai viewport `Kind::Scroll` dengan
+   `dialogListScroll`/`dialogListMax`, scrollbar tipis, dan hit-test ter-clip — semua baris
+   (termasuk 20+ entity bertumpuk) bisa digulir & dipilih. Judul dialog di-ellipsis.
+2. **Tree**: indentasi dibatasi 5 level (guide line juga), kunci mendapat porsi minimum,
+   tombol "Show more elements" lebarnya dihitung dari sisa ruang (tidak keluar kanan).
+3. **Home/Worlds**: viewport list menyisipkan ruang FAB (206 dp saat expanded, 92 dp normal;
+   218 dp untuk World) sehingga baris terakhir tidak tertutup. Label FAB "New World"/
+   "Import World" kini bisa diketuk (memiliki `action`).
+4. **Help & About**: heading ditandai eksplisit (tidak ditebak dari huruf pertama), tiap baris
+   dibungkus dengan `wrappedTextHeight()` — package name referensi tidak lagi terpotong.
+5. **Progress dialog**: tinggi mengikuti pesan yang dibungkus, bukan tetap 120 dp.
+6. **Ellipsis/tail-fit**: judul app bar, nama world, path browser, nama file, block flat world,
+   dan nama di drawer kini terpotong rapi (path dari kiri dengan "…", sisanya dari kanan).
+7. **Breadcrumb**: lebar crumb/filter diukur dengan `fontTextWidth()` (bukan `size()*8`),
+   benar untuk UTF-8 dan huruf lebar.
+8. **Overflow menu**: item dibungkus `ui::list` agar tidak keluar layar pada device pendek.
+9. **Map legend**: lebar mengikuti `a.w` dan menangkap tap (`A_BLOCK`) agar tidak membuka
+   dialog peta. Toast di-clamp agar tidak naik keluar area aplikasi.
+10. **String value**: jumlah baris field mengikuti ruang layar (`a.h-210`), bukan batas 10 tetap.
+
+#### 27.3 Pengujian
+- Host **64/64 + 95/95** ASan/UBSan. M60: dialog 30 opsi menghasil `dialogListMax > 0`,
+  scroll ter-clamp, dan path panjang dipotong dari kiri.
+- Render host `15_value_caret.png`: kursor hijau tampil setelah "42"; `06_help.png`: baris
+  package name terbungkus, heading/body terbaca.
+- APK `out/NBTEditor.apk` **v1.7.27 (code 48)**. Verifikasi fisik tertunda: setelah reboot,
+  Infinix kembali `unauthorized` dan screencap macet — perlu otorisasi USB ulang dari user.
+
 ### 26. Verifikasi akhir di Infinix — import MCPE berhasil (patch 1.7.26)
 
 **Hand-off masih gagal di v1.7.25** walaupun intent sudah sesuai referensi: MCPE terbuka di menu

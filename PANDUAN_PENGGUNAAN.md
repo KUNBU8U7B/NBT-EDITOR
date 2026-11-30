@@ -1,6 +1,6 @@
 # Panduan Penggunaan NBT Editor
 
-Versi aplikasi: **1.7.26**.
+Versi aplikasi: **1.7.27**.
 Nama paket: `com.nbteditor`. Semua data diproses **di perangkat saja**, tanpa akses jaringan.
 
 ---
@@ -79,7 +79,7 @@ Dibuka lewat **Edit** pada world, atau **M → Show Map** di dalam world.
 - **Tap marker** — bila hanya satu entity, editor NBT-nya langsung terbuka. Bila beberapa entity
   menumpuk, akan muncul daftar pilihan (bukan hanya entity pertama).
 - **ENTITIES** — menampilkan **semua** entity pada chunk yang disentuh (tanpa batas 8 baris),
-  dapat digulir, urut berdasarkan identifier dan posisi.
+  dapat digulir, urut berdasarkan identifier dan posisi. Daftar opsi panjang selalu bisa digulir.
 - **Marker spawn** — mengikuti `SpawnX` / `SpawnZ` dari `level.dat`, bukan Titik (0,0).
 - **Laci navigasi** — geser dari tepi kiri (mulai sekitar 55 dp dari tepi; pada Infinix jangan
   mulai tepat di pinggir karena akan kena gesture BACK sistem) atau tekan tombol **=** di kanan atas.
@@ -112,6 +112,7 @@ Editor hierarkis satu tampilan (tidak berpindah halaman saat membuka cabang).
 ### 5.2 Mengedit nilai
 - Tekan baris bertipe scalar → dialog **Edit** muncul di atas tree.
 - Tekan kolom nilai → **keyboard bawaan perangkat** tampil (tidak ada keyboard khusus).
+- **Kursor teks berkedip** di akhir nilai yang sedang diketik, sehingga jelas di mana teks akan masuk.
 - Ketik nilai lalu tekan **SAVE**, atau **CANCEL** untuk membatalkan.
 - Nilai teks panjang/ multi-baris otomatis dibungkus (wrap), tidak terpotong.
 - Status `*` di judul dan tulisan `unsaved` menandakan perubahan belum disimpan.

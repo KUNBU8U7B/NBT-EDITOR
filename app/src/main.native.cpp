@@ -2399,6 +2399,10 @@ struct AppState {
     bool keypadOpen = false;
     std::string keypadTarget;         // "value" | "addName" | "renameName" | "searchFilter"
     std::string keypadBuf;
+    // Daftar opsi di dialog modal bisa lebih panjang dari layar (entity
+    // bertumpuk, tag options). Offset ini menggulirnya tanpa mengubah state.
+    int dialogListScroll = 0;
+    int dialogListMax = 0;
     bool keypadShift = false;
     bool keypadNumeric = true;
     int64_t lastKeyMs = 0;
@@ -3048,6 +3052,7 @@ void openDialog(AppState& a, const std::string& title, const std::string& msg,
     a.dialog.pos = pos;   a.dialog.neg = neg;   a.dialog.neu = neu;
     a.dialog.posAction = posAct; a.dialog.negAction = negAct; a.dialog.neuAction = neuAct;
     a.dialogTargetIndex = -1;
+    a.dialogListScroll = 0; a.dialogListMax = 0;
 }
 void closeDialog(AppState& a) {
     a.dialog = ui::Dialog{};
@@ -3503,7 +3508,8 @@ ui::Node appBar(const AppState& a, const std::string& title, bool backButton,
     int titleW = a.w - x - actionSpace - kPad;
     if (titleW < 40) titleW = 40;
     bar.kids.push_back(ui::text({x, kTopInset + (kBarInnerH - gfx::kGlyphH) / 2 + contentOffset,
-                                 titleW, gfx::kGlyphH + 2}, title, th.onPrimary));
+                                 titleW, gfx::kGlyphH + 2},
+                                gfx::ellipsizeForWidth(title, titleW - 2, 1), th.onPrimary));
     int ax = a.w - kPad;
     for (auto it = actions.rbegin(); it != actions.rend(); ++it) {
         ui::Node b = *it;
@@ -3538,20 +3544,27 @@ ui::Node buildOverflowMenu(AppState& a) {
     });
     head.bg = th.primary;
     panel.kids.push_back(head);
+    // Item menu dibungkus Scroll agar tidak ada yang keluar layar pada
+    // perangkat pendek. Header tetap di atas, daftar bisa digulir.
     int ry = top + 128;
+    std::vector<ui::Node> menuRows;
     for (auto& it : a.menuItems) {
-        ui::Node r = ui::button({12, ry, w - 24, 46}, it.first, th.surface, th.onSurface,
-                                it.second, 8);
+        ui::Node r = ui::button({12, ry, w - 24, 46},
+                                gfx::ellipsizeForWidth(it.first, w - 28, 1),
+                                th.surface, th.onSurface, it.second, 8);
         r.radius = 8;
-        panel.kids.push_back(r);
+        menuRows.push_back(r);
         ry += 52;
     }
+    const int menuTop = top + 128;
+    panel.kids.push_back(ui::list({0, menuTop, w, a.h - menuTop - 8}, menuRows));
     panel.bg = th.surface;
     root.push_back(panel);
     return ui::panel({0, 0, a.w, a.h}, root);
 }
 
 // ---------- HOME -------------------------------------------------------------
+inline std::string tailFit(const std::string& s, int maxWidth);   // defined in L6c
 ui::Node buildHome(AppState& a) {
     gfx::Theme th = a.theme;
     std::vector<ui::Node> root;
@@ -3576,9 +3589,11 @@ ui::Node buildHome(AppState& a) {
         ui::Node row = ui::panel({area.x, dy, area.w, 76}, {
             ui::iconTile({area.x + 12, dy + 12, 48, 48}, w.encrypted ? th.error : th.secondary,
                          w.encrypted ? "!" : "W", w.iconPath),
-            ui::text({area.x + 72, dy + 8, area.w - 84, 20}, w.displayName, fgOf(a), 1, true),
+            ui::text({area.x + 72, dy + 8, area.w - 84, 20},
+                     gfx::ellipsizeForWidth(w.displayName, area.w - 86, 1), fgOf(a), 1, true),
             ui::text({area.x + 72, dy + 32, area.w - 84, 16}, gfx::humanSize(w.sizeBytes), mutOf(a)),
-            ui::text({area.x + 72, dy + 50, area.w - 84, 16}, w.internalName, mutOf(a)),
+            ui::text({area.x + 72, dy + 50, area.w - 84, 16},
+                     tailFit(w.internalName, area.w - 86), mutOf(a)),
         });
         row.bg = surfOf(a); row.radius = 8;
         row.action = A_WORLD_OPTIONS; row.actionLong = A_WORLD_DELETE; row.index = idx++;
@@ -3586,7 +3601,9 @@ ui::Node buildHome(AppState& a) {
         dy += 82;
     }
     a.contentBottom = dy + a.scrollY;
-    root.push_back(ui::list({area.x, area.y, area.w, a.h - area.y - 16}, rows));
+    // Sisipkan ruang untuk FAB (+ / N / I) agar baris terakhir tertutup.
+    root.push_back(ui::list({area.x, area.y, area.w,
+                             a.h - area.y - (a.fabExpanded ? 206 : 92)}, rows));
 
     // FAB stack: main "+" expands into two labelled actions (reference pattern).
     const int fx = a.w - 68;
@@ -3594,9 +3611,11 @@ ui::Node buildHome(AppState& a) {
         ui::Node labNew = ui::panel({fx - 118, a.h - 188, 110, 28}, {
             ui::text({fx - 114, a.h - 184, 102, 22}, "New World", th.onPrimary, 1, true)});
         labNew.bg = th.primary; labNew.radius = 6;
+        labNew.action = A_WORLD_CREATE; labNew.index = -1;
         ui::Node labImp = ui::panel({fx - 118, a.h - 128, 110, 28}, {
             ui::text({fx - 114, a.h - 124, 102, 22}, "Import World", th.onPrimary, 1, true)});
         labImp.bg = th.primary; labImp.radius = 6;
+        labImp.action = A_WORLD_IMPORT; labImp.index = -1;
         root.push_back(labNew);
         root.push_back(ui::button({fx, a.h - 192, 52, 52}, "N", th.secondary, th.onPrimary,
                                   A_WORLD_CREATE, 24));
@@ -3636,7 +3655,8 @@ ui::Node buildWorlds(AppState& a) {
         ui::Node row = ui::panel({area.x, dy, area.w, 64}, {
             ui::iconTile({area.x + 10, dy + 12, 40, 40}, w.encrypted ? th.error : th.secondary,
                          w.encrypted ? "!" : "W", w.iconPath),
-            ui::text({area.x + 62, dy + 12, area.w - 74, 18}, w.displayName, fgOf(a)),
+            ui::text({area.x + 62, dy + 12, area.w - 74, 18},
+                     gfx::ellipsizeForWidth(w.displayName, area.w - 76, 1), fgOf(a)),
             ui::text({area.x + 62, dy + 34, area.w - 74, 16},
                       gfx::humanSize(w.sizeBytes) + " · " + w.internalName +
                       (w.encrypted ? " · encrypted" : ""), mutOf(a)),
@@ -3649,7 +3669,8 @@ ui::Node buildWorlds(AppState& a) {
     a.contentBottom = dy + a.scrollY;   // content height for the scroll clamp
     // The list was built but never attached to the page: the screen rendered
     // empty (audit finding A2). Now it is a real scroll container.
-    ui::Node list = ui::list({area.x, area.y, area.w, a.h - area.y - 96}, rows);
+    // E (h-192), N (h-132), + (h-72): reservasi 218 dp.
+    ui::Node list = ui::list({area.x, area.y, area.w, a.h - area.y - 218}, rows);
     root.push_back(list);
 
     // FAB stack (reference: "+" with New World / Import World actions)
@@ -3679,7 +3700,7 @@ ui::Node buildBrowser(AppState& a) {
     int y = kBarH + 6;
     ui::Node pathbar = ui::panel({10, y, a.w - 20, 30}, {
         ui::button({12, y + 2, 26, 26}, "^", surfOf(a), th.primary, A_BROWSE_UP, 13),
-        ui::text({44, y + 6, a.w - 66, 18}, a.browseDir, mutOf(a)),
+        ui::text({44, y + 6, a.w - 66, 18}, tailFit(a.browseDir, a.w - 70), mutOf(a)),
     });
     pathbar.bg = surfOf(a); pathbar.radius = 6;
     root.push_back(pathbar);
@@ -3707,7 +3728,9 @@ ui::Node buildBrowser(AppState& a) {
         ui::Node row = ui::panel({kPad, dy, a.w - 2 * kPad, kRowH}, {
             ui::iconTile({kPad + 8, dy + 10, 24, 24}, isDir ? gfx::rgb(0xff, 0xd5, 0x4f) : th.secondary,
                          isDir ? "D" : "F"),
-            ui::text({kPad + 44, dy + 13, a.w - kPad * 2 - 130, 18}, baseName(p) + (isDir ? "/" : ""), fgOf(a)),
+            ui::text({kPad + 44, dy + 13, a.w - kPad * 2 - 130, 18},
+                     gfx::ellipsizeForWidth(baseName(p) + (isDir ? "/" : ""),
+                                            a.w - kPad * 2 - 132, 1), fgOf(a)),
             ui::text({a.w - kPad - 96, dy + 13, 96, 18},
                       isDir ? "" : gfx::humanSize(app::dirSize(p)), mutOf(a)),
         });
@@ -3802,7 +3825,8 @@ ui::Node buildTree(AppState& a) {
         std::string label = (k == 0) ? "root"
                                      : (d.arena[idx].name.empty() ? "<unnamed>" : d.arena[idx].name);
         labels.push_back(label);
-        widths.push_back(std::max(44, (int)label.size() * gfx::kGlyphAdv + 12));
+        // Ukur dengan advance glyph asli (bukan byte count), termasuk UTF-8.
+        widths.push_back(std::max(44, gfx::fontTextWidth(label, 1) + 12));
     }
 
     const int separatorW = 18;
@@ -3817,7 +3841,7 @@ ui::Node buildTree(AppState& a) {
     std::string filterText;
     if (!a.ed.filter.empty()) {
         filterText = "filter: " + a.ed.filter;
-        contentWidth += (int)filterText.size() * gfx::kGlyphAdv + 8;
+        contentWidth += gfx::fontTextWidth(filterText, 1) + 8;
     }
 
     bool pathChanged = (a.breadcrumbPath != crumbPath);
@@ -3859,7 +3883,7 @@ ui::Node buildTree(AppState& a) {
     if (!filterText.empty()) {
         ui::Node f = ui::text(
             {crumbRect.x + contentX + 4, crumbRect.y + 5,
-             (int)filterText.size() * gfx::kGlyphAdv, 16},
+             gfx::fontTextWidth(filterText, 1) + 4, 16},
             filterText, th.primary);
         f.id = "breadcrumb_filter";
         crumbs.kids.push_back(f);
@@ -3892,8 +3916,9 @@ ui::Node buildTree(AppState& a) {
     for (size_t k = 0; k < entries.size(); ++k) {
         const TreeEntry& entry = entries[k];
         if (entry.kind == TreeEntryKind::MoreElements) {
-            ui::Node more = ui::button({kPad + 8 + entry.depth * 14, rowY,
-                                        a.w - 2 * kPad - 16, kRowH - 4},
+            const int moreX = kPad + 8 + std::min(5, std::max(0, entry.depth)) * 14;
+            ui::Node more = ui::button({moreX, rowY,
+                                        std::max(80, a.w - kPad - 8 - moreX), kRowH - 4},
                 "Show more elements (" + std::to_string(entry.elementIndex) + " shown)",
                 th.surface, th.onSurfaceMuted, A_TREE_MORE, 6);
             more.index = (int)k;
@@ -4021,7 +4046,8 @@ ui::Node buildFlat(AppState& a) {
     for (auto& l : a.flatLayers) {
         total += (int)l.count;
         ui::Node row = ui::panel({area.x, ry, area.w, kRowH}, {
-            ui::text({area.x + 12, ry + 8, area.w - 150, 18}, l.block, fgOf(a), 1, true),
+            ui::text({area.x + 12, ry + 8, area.w - 150, 18},
+                     gfx::ellipsizeForWidth(l.block, area.w - 152, 1), fgOf(a), 1, true),
             ui::text({area.x + 12, ry + 26, area.w - 150, 16}, "x" + std::to_string(l.count), mutOf(a)),
         });
         ui::Node up = ui::button({area.x + area.w - 92, ry + 10, 32, 28}, "^", bgOf(a), fgOf(a), A_FLAT_LAYER_UP);
@@ -4055,39 +4081,45 @@ ui::Node buildHelp(AppState& a) {
     gfx::Theme th = a.theme;
     std::vector<ui::Node> root;
     root.push_back(appBar(a, "Help & About", true, {}));
-    std::vector<std::string> lines = {
-        "NBT Editor (native C++)",
-        "Reference: MineTuner+ 2.2.3 (com.hextetrahedral.minetuner)",
-        "Reference discussion: discord.gg/Mr2za3VkUQ",
-        "Version " + std::string(kAppVersion) + " (build " + std::to_string(kAppBuild) + ")",
-        "",
-        "File",
-        "Open: browse to any .dat / .nbt file",
-        "New: create a fresh root compound",
-        "Save: atomic write to the same path",
-        "level.dat is auto-detected (8-byte header)",
-        "",
-        "Editing",
-        "Tap a row: drill down / edit value",
-        "Long press: rename, delete, copy, move",
-        "+ adds a tag of any of the 13 types",
-        "Search filters keys across the document",
-        "",
-        "Worlds",
-        "Import/export .mcworld (zip)",
-        "Create a custom flat world",
-        "Encrypted worlds are detected and blocked",
-        "",
-        "All data stays on this device. No network access.",
+    // {header?, teks}. Heading tidak lagi ditebak dari huruf pertama —
+    // hampir semua baris isi diawali huruf, sehingga sebelumnya bold semua.
+    std::vector<std::pair<bool, std::string>> lines = {
+        {true,  "NBT Editor (native C++)"},
+        {false, "Reference: MineTuner+ 2.2.3 (com.hextetrahedral.minetuner)"},
+        {false, "Reference discussion: discord.gg/Mr2za3VkUQ"},
+        {false, "Version " + std::string(kAppVersion) + " (build " + std::to_string(kAppBuild) + ")"},
+        {false, ""},
+        {true,  "File"},
+        {false, "Open: browse to any .dat / .nbt file"},
+        {false, "New: create a fresh root compound"},
+        {false, "Save: atomic write to the same path"},
+        {false, "level.dat is auto-detected (8-byte header)"},
+        {false, ""},
+        {true,  "Editing"},
+        {false, "Tap a row: drill down / edit value"},
+        {false, "Long press: rename, delete, copy, move"},
+        {false, "+ adds a tag of any of the 13 types"},
+        {false, "Search filters keys across the document"},
+        {false, ""},
+        {true,  "Worlds"},
+        {false, "Import/export .mcworld (zip)"},
+        {false, "Create a custom flat world"},
+        {false, "Encrypted worlds are detected and blocked"},
+        {false, ""},
+        {false, "All data stays on this device. No network access."},
     };
+    const int textW = a.w - 2 * kPad;
     int y = kBarH + 12 - a.scrollY;
     std::vector<ui::Node> rows;
-    for (auto& l : lines) {
-        if (l.empty()) { y += 8; continue; }
-        bool head = (l[0] != ' ');
-        rows.push_back(ui::text({kPad, y, a.w - 2 * kPad, 20}, l,
-                                head ? th.primary : fgOf(a), 1, head));
-        y += 24;
+    for (const auto& item : lines) {
+        if (item.second.empty()) { y += 8; continue; }
+        // Bungkus baris panjang (contoh package name referensi) agar tidak
+        // terpotong di tepi layar.
+        const int h = gfx::wrappedTextHeight(item.second, textW, 1);
+        ui::Node n = ui::textBlock({kPad, y, textW, h}, item.second,
+                                   item.first ? th.primary : fgOf(a), 1, item.first);
+        rows.push_back(n);
+        y += h + 6;
     }
     a.contentBottom = y + a.scrollY;
     // a real scroll container: before, the text simply overflowed the screen
@@ -4105,10 +4137,27 @@ namespace app {
 // ---- drawing ---------------------------------------------------------------
 inline gfx::Color fgFrom(const gfx::Theme& th) { return th.onSurface; }
 
+// Potong dari kiri (diawali …) untuk path/nama panjang: bagian akhir yang
+// biasanya paling penting tetap terbaca, tidak keluar dari kartu.
+inline std::string tailFit(const std::string& s, int maxWidth) {
+    if (maxWidth <= 0) return "";
+    if (gfx::fontTextWidth(s, 1) <= maxWidth) return s;
+    const std::string mark = "\xE2\x80\xA6";  // …
+    std::string out = s;
+    while (!out.empty() && gfx::fontTextWidth(mark + out, 1) > maxWidth)
+        out.erase(out.begin());
+    return mark + out;
+}
+
 // The map widget needs live world state (db path, pan/zoom) while drawNode only
 // receives a Theme. renderFrame publishes the state here for the duration of
 // one frame; it is never read outside the render thread.
 static AppState* g_renderState = nullptr;
+
+// Kursor teks: ditampilkan hanya saat IME aktif, berkedip 2 Hz. Dijaga di
+// globals sehingga drawNode() (tanpa AppState) tetap bisa menggambarnya.
+static std::atomic<bool> g_caretActive{false};
+static std::atomic<bool> g_caretOn{true};
 static std::unordered_map<uint64_t, std::vector<BlockColor>> g_mapChunks;
 // Subchunk cache is owned exclusively by the prefetch worker; the render
 // thread never touches it.  All hand-off goes through g_mapCacheMutex.
@@ -4458,14 +4507,43 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
                                n.value.empty() ? "(empty)" : n.value,
                                n.value.empty() ? th.onSurfaceMuted : th.onSurface);
             }
+            // Kursor teks: user harus melihat di mana ketikan akan masuk.
+            if (g_caretActive.load(std::memory_order_relaxed) &&
+                g_caretOn.load(std::memory_order_relaxed) && n.action == A_KEY_OPEN) {
+                const int cy = r.y + 16 + (r.h - 18 - gfx::kGlyphH) / 2;
+                int cx;
+                if (n.multiline) {
+                    // Anchor ke原点 textWrapped (r.y+16), bukan ke tengah field,
+                    // kalau tidak kursor baris terakhir jatuh di luar field.
+                    const std::string shown = n.value.empty() ? "(empty)" : n.value;
+                    const auto lines = gfx::wrapText(shown, r.w - 16, 1);
+                    const int lineH = gfx::kGlyphH + 3;
+                    const size_t last = lines.empty() ? 0 : lines.size() - 1;
+                    cx = r.x + 8 + c.textWidth(lines.empty() ? "" : lines[last], 1);
+                    c.fill({cx, r.y + 16 + (int)last * lineH, 2, gfx::kGlyphH - 2}, th.primary);
+                } else {
+                    const std::string shown = n.value.empty() ? "(empty)" : n.value;
+                    const std::string cut = gfx::ellipsizeForWidth(shown, std::max(1, r.w - 20), 1);
+                    cx = r.x + 8 + c.textWidth(cut, 1) + 1;
+                    cx = std::min(cx, r.right() - 6);
+                    c.fill({cx, cy, 2, gfx::kGlyphH - 2}, th.primary);
+                }
+            }
             c.popClip();
             break; }
         case ui::Kind::SearchField: {
             c.roundRect(r, n.radius, th.background);
             if (n.borderW) c.stroke(r, th.outline, n.borderW);
             c.pushClip(r);
-            c.text(r.x + 6, r.y + (r.h - gfx::kGlyphH) / 2, n.value.empty() ? "search" : n.value,
+            const std::string shown = n.value.empty() ? "search" : n.value;
+            c.text(r.x + 6, r.y + (r.h - gfx::kGlyphH) / 2, shown,
                    n.value.empty() ? th.onSurfaceMuted : th.onSurface);
+            if (g_caretActive.load(std::memory_order_relaxed) &&
+                g_caretOn.load(std::memory_order_relaxed)) {
+                const std::string cut = gfx::ellipsizeForWidth(shown, std::max(1, r.w - 16), 1);
+                const int cx = std::min(r.x + 6 + c.textWidth(cut, 1) + 1, r.right() - 6);
+                c.fill({cx, r.y + (r.h - gfx::kGlyphH) / 2, 2, gfx::kGlyphH - 2}, th.primary);
+            }
             c.popClip();
             break; }
         case ui::Kind::Scroll:
@@ -4496,8 +4574,11 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
             c.roundRect(r, 6, n.bg);
             if (n.selected) c.stroke(r, th.primary, 2);
             // Hierarki: indentasi tetap per-level + garis panduan tipis.
-            const int indent = std::max(0, n.depth) * 14;
-            for (int level = 1; level <= n.depth; ++level) {
+            // Indentasi dibatasi 5 level agar kolom kunci tidak hilang dan
+            // tombol tidak keluar kanan pada hierarchy yang sangat dalam.
+            const int depthShown = std::min(5, std::max(0, n.depth));
+            const int indent = depthShown * 14;
+            for (int level = 1; level <= depthShown; ++level) {
                 const int gx = r.x + 8 + (level - 1) * 14 + 6;
                 c.fill({gx, r.y + 4, 1, r.h - 8}, gfx::rgba(th.outline.r, th.outline.g,
                                                             th.outline.b, 90));
@@ -4529,10 +4610,14 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
             // their prefix and end in an ellipsis instead of losing their sign.
             const int contentRight = r.right() - 8;
             const int available = std::max(1, contentRight - tx);
-            const int summaryLimit = std::min(132, std::max(48, available * 2 / 5));
+            // Kunci selalu dapat porsi minimum; nilai tidak boleh memakannya.
+            const int minKeyWidth = std::min(90, available * 2 / 5);
+            const int summaryLimit = std::max(24,
+                std::min(120, available - minKeyWidth));
             const int summaryWidth = n.text2.empty()
                 ? 0 : std::min(c.textWidth(n.text2), summaryLimit);
-            const int summaryX = contentRight - summaryWidth;
+            const int summaryX = std::min(contentRight,
+                std::max(tx + minKeyWidth, contentRight - summaryWidth));
             const int keyWidth = std::max(1, summaryX - 8 - tx);
             c.textEllipsisAt(tx, r.y + 4, keyWidth, n.text, th.onSurface);
             if (!n.text2.empty()) {
@@ -4600,6 +4685,8 @@ inline void advanceDrawerAnimation(AppState& a) {
 
 inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     a.theme = a.dark ? gfx::themeDark() : gfx::themeLight();
+    g_caretActive.store(a.keypadOpen, std::memory_order_relaxed);
+    g_caretOn.store((a.nowMs / 500) % 2 == 0, std::memory_order_relaxed);
     pruneTreeAnim(a);   // buang entri animasi lama (jika ada)
     advanceDrawerAnimation(a);
     canvas.setScale(a.scale > 0 ? a.scale : 1);
@@ -4672,7 +4759,8 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         canvas.pushClip(d);
 
         int cy = d.y + pad;
-        canvas.text(d.x + pad, cy, a.dialog.title, a.theme.onSurface);
+        canvas.textEllipsisAt(d.x + pad, cy, contentW, a.dialog.title,
+                              a.theme.onSurface);
         cy += titleH;
         for (auto& ln : mlines) {
             canvas.text(d.x + pad, cy, ln, a.theme.onSurfaceMuted);
@@ -4689,17 +4777,49 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
                 cy += b.rect.h + 8;
             }
         }
-        // option rows (tag options)
+        // option rows (tag options / entity tumpukan): pakai viewport scroll
+        // agar baris di bawah layar tetap bisa digulir dan dipilih.
+        int btnReserve = hasButtons ? 44 : 6;
+        int listTop = cy;
+        int listBottom = d.bottom() - pad - btnReserve;
+        int listViewH = std::max(24, listBottom - listTop);
+        int optContentH = optH;
+        int maxDlgScroll = std::max(0, optContentH - listViewH);
+        a.dialogListMax = maxDlgScroll;
+        a.dialogListScroll = std::max(0, std::min(maxDlgScroll, a.dialogListScroll));
+        // Widget scroll ini menangkap gesture untuk daftar opsi dialog.
+        // Dimasukkan SEBELUM baris agar hit-test (reverse z-order) tetap
+        // mengutamakan baris yang terlihat.
+        ui::Node dlgScroll;
+        dlgScroll.kind = ui::Kind::Scroll;
+        dlgScroll.rect = {d.x, listTop, d.w, listViewH};
+        dlgScroll.action = A_BLOCK;
+        dlgScroll.user = 1;   // penanda: daftar opsi dialog, bukan list layar
+        mutRef.uiRoot->kids.push_back(dlgScroll);
+
+        canvas.pushClip({d.x, listTop, d.w, listViewH});
+        int optY = listTop - a.dialogListScroll;
         for (const auto& source : a.dialog.body) {
             // Work on a copy: a.dialog.body persists across frames, while the
             // translation below is only valid in absolute screen coordinates.
             ui::Node b = source;
-            ui::translateNodeRecursive(b, (d.x + pad) - b.rect.x, cy - b.rect.y);
+            ui::translateNodeRecursive(b, (d.x + pad) - b.rect.x, optY - b.rect.y);
             b.rect.w = contentW;
-            drawNode(canvas, a.theme, b, 1);
-            mutRef.uiRoot->kids.push_back(b);
-            cy += b.rect.h + 4;
+            if (b.rect.bottom() >= listTop && b.rect.y <= listBottom) {
+                drawNode(canvas, a.theme, b, 1);
+                mutRef.uiRoot->kids.push_back(b);
+            }
+            optY += b.rect.h + 4;
         }
+        canvas.popClip();
+        if (maxDlgScroll > 0) {
+            // Scrollbar tipis di sisi kanan daftar.
+            int sbH = std::max(16, listViewH * listViewH / std::max(1, optContentH));
+            int sbY = listTop + (listViewH - sbH) * a.dialogListScroll /
+                      std::max(1, maxDlgScroll);
+            canvas.fill({d.right() - 8, sbY, 3, sbH}, a.theme.primary);
+        }
+        cy = listBottom;
 
         // buttons (right aligned, Material order: neutral, negative, positive)
         if (hasButtons) {
@@ -4746,14 +4866,18 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     // ---- progress dialog ----
     if (a.progressOpen) {
         if (!a.dialog.open && !a.keypadOpen) addModalScrim();
-        Rect d{40, a.h / 2 - 60, a.w - 80, 120};
+        // Tinggi mengikuti pesan yang dibungkus (path panjang tidak terpotong).
+        const int msgH = std::min(120, gfx::wrappedTextHeight(a.progressMsg, a.w - 108, 1));
+        const int dH = 78 + msgH;
+        Rect d{40, std::max(16, (a.h - dH) / 2), a.w - 80, dH};
         canvas.roundRect(d, 10, a.theme.surface);
         canvas.pushClip(d);
-        canvas.text(d.x + 14, d.y + 12, a.progressTitle, a.theme.onSurface);
-        canvas.textWrapped({d.x + 14, d.y + 30, d.w - 28, 38}, a.progressMsg,
+        canvas.textEllipsisAt(d.x + 14, d.y + 12, d.w - 28, a.progressTitle,
+                              a.theme.onSurface);
+        canvas.textWrapped({d.x + 14, d.y + 30, d.w - 28, msgH}, a.progressMsg,
                            a.theme.onSurfaceMuted);
         ui::Node prog;
-        prog.kind = ui::Kind::Progress; prog.rect = {d.x + 14, d.y + 74, d.w - 28, 12};
+        prog.kind = ui::Kind::Progress; prog.rect = {d.x + 14, d.bottom() - 30, d.w - 28, 12};
         prog.value = std::to_string(a.progressValue); prog.bg = a.theme.primary;
         drawNode(canvas, a.theme, prog, 1);
         canvas.popClip();
@@ -4768,6 +4892,7 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         int lines = gfx::wrappedLineCount(it->message, a.w - 48, 1);
         int th = std::max(34, lines * (gfx::kGlyphH + 3) + 12);
         ty -= th - 34;   // keep the bottom edge of a single-line toast stable
+        if (ty < kBarH + 8) break;   // jangan naik ke luar area aplikasi
         Rect t{14, ty, a.w - 28, th};
         canvas.roundRect(t, 8, gfx::rgba(0x20, 0x20, 0x20, 220));
         canvas.pushClip(t);
@@ -4791,14 +4916,15 @@ ui::Node buildMap(AppState& a) {
     view.action = A_MAP_TAP;
     root.push_back(view);
     // scale legend, like the reference's detail-level list
-    ui::Node legend = ui::panel({kPad, a.h - 46, 300, 34}, {
-        ui::text({kPad + 8, a.h - 40, 290, 22},
+    ui::Node legend = ui::panel({kPad, a.h - 46, a.w - 2 * kPad, 34}, {
+        ui::text({kPad + 8, a.h - 40, a.w - 2 * kPad - 16, 22},
                  "Zoom " + std::to_string((int)(a.mapScale * 100)) + "%  ·  " +
                  std::to_string(g_markerCount.load(std::memory_order_acquire)) + "/" +
                  std::to_string(g_entityKeyCount.load(std::memory_order_acquire)) + " entities",
                  th.onPrimary, 1, true),
     });
     legend.bg = gfx::rgba(0, 0, 0, 150); legend.radius = 6;
+    legend.action = A_BLOCK;   // legenda tidak meneruskan tap ke peta
     root.push_back(legend);
     if (a.drawerOpen) root.push_back(buildDrawer(a));
     return ui::panel({0, 0, a.w, a.h}, root);
@@ -4828,9 +4954,11 @@ ui::Node buildDrawer(AppState& a) {
     ui::Node head = ui::panel({0, kTopInset, w, 160}, {
         ui::iconTile({16, kTopInset + 16, 56, 56}, th.onPrimary, "N", a.activeWorldIcon),
         ui::text({16, kTopInset + 84, w - 32, 22},
-                 a.activeWorldName.empty() ? "NBT Editor" : a.activeWorldName,
+                 gfx::ellipsizeForWidth(a.activeWorldName.empty()
+                     ? "NBT Editor" : a.activeWorldName, w - 34, 1),
                  th.onPrimary, 1, true),
-        ui::text({16, kTopInset + 112, w - 32, 18}, baseName(a.activeWorldFolder), th.onPrimary, 1),
+        ui::text({16, kTopInset + 112, w - 32, 18},
+                 tailFit(baseName(a.activeWorldFolder), w - 34), th.onPrimary, 1),
     });
     head.bg = th.primary;
     panel.kids.push_back(head);
@@ -5170,7 +5298,11 @@ inline std::vector<ui::Node> buildDialogBody(AppState& a, int contentW, int& out
         int fieldH = 34;
         if (multilineValue) {
             const std::string shown = a.valueText.empty() ? std::string("(empty)") : a.valueText;
-            const int lines = std::min(10, gfx::wrappedLineCount(shown, contentW - 16, 1));
+            // Batasi oleh ruang layar nyata, bukan angka tetap 10, agar field
+            // tidak pernah melewati bawah dialog pada layar pendek.
+            const int maxLines = std::max(3, (a.h - 210) / (gfx::kGlyphH + 3));
+            const int lines = std::min(maxLines,
+                                       gfx::wrappedLineCount(shown, contentW - 16, 1));
             fieldH = 20 + (lines + 1) * (gfx::kGlyphH + 3);
         }
         Node f = field({0, 0, contentW, fieldH}, "value", a.valueText,
@@ -7818,11 +7950,19 @@ static void dispatchTouch(AppState& a) {
                 if (!a.touchInBreadcrumb && a.uiRoot) {
                     if (ui::Node* sc2 = ui::findScrollAt(*a.uiRoot, ex, ey)) {
                         int scrollDelta = axisJustLocked ? (a.touchStartY - ey) : dy;
-                        a.scrollY += scrollDelta;
-                        int maxScroll = a.contentBottom - (sc2->rect.y + sc2->rect.h);
-                        if (maxScroll < 0) maxScroll = 0;
-                        if (a.scrollY < 0) a.scrollY = 0;
-                        if (a.scrollY > maxScroll) a.scrollY = maxScroll;
+                        if (sc2->user == 1) {
+                            // Daftar opsi dialog modal: gulir daftar, bukan layar.
+                            a.dialogListScroll += scrollDelta;
+                            if (a.dialogListScroll < 0) a.dialogListScroll = 0;
+                            if (a.dialogListScroll > a.dialogListMax)
+                                a.dialogListScroll = a.dialogListMax;
+                        } else {
+                            a.scrollY += scrollDelta;
+                            int maxScroll = a.contentBottom - (sc2->rect.y + sc2->rect.h);
+                            if (maxScroll < 0) maxScroll = 0;
+                            if (a.scrollY < 0) a.scrollY = 0;
+                            if (a.scrollY > maxScroll) a.scrollY = maxScroll;
+                        }
                     }
                 }
                 continue;
@@ -11261,6 +11401,43 @@ static ui::Node buildKeypadResult(AppState& a) {
               " comp=" + std::to_string(compressed ? 1 : 0));
     }
 
+    // M60: daftar opsi panjang digulir (tidak keluar layar) dan path panjang
+    // dipotong dari kiri agar bagian akhir tetap terbaca.
+    {
+        AppState s = makeState(360, 780);
+        s.scale = 2;
+        s.screen = S_TREE;
+        openDialog(s, "Many entities", "Select one", "", 0, "CANCEL", A_DIALOG_NEG);
+        for (int i = 0; i < 30; ++i) {
+            ui::Node b;
+            b.kind = ui::Kind::Button;
+            b.rect = {24, 0, s.w - 48, 30};
+            b.text = "entity " + std::to_string(i);
+            b.action = A_ENTITY_PICK; b.index = i;
+            s.dialog.body.push_back(b);
+        }
+        const int pw = s.w * s.scale, ph = s.h * s.scale;
+        std::vector<uint32_t> buf((size_t)pw * ph);
+        gfx::Canvas c;
+        c.bind(buf.data(), pw, ph, pw);
+        renderFrame(s, c);
+        const bool scrollable = s.dialogListMax > 0;
+        s.dialogListScroll = 99999;
+        renderFrame(s, c);
+        const bool clamped = s.dialogListScroll == s.dialogListMax;
+
+        const std::string path =
+            "/storage/emulated/0/Android/data/com.example/files/MinecraftWorlds";
+        const std::string fitted = tailFit(path, 100);
+        const bool pathFits = gfx::fontTextWidth(fitted, 1) <= 100 &&
+                              fitted.size() < path.size();
+        check(scrollable && clamped && pathFits,
+              "M60 long dialog list scrolls + long path fits",
+              "max=" + std::to_string(s.dialogListMax) +
+              " clamped=" + std::to_string(clamped ? 1 : 0) +
+              " path=" + std::to_string(pathFits ? 1 : 0));
+    }
+
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
     app::appWorker().stop();
     if (g_fail) std::exit(1);
@@ -11415,6 +11592,17 @@ static void run(const std::string& dir, int w, int h, int scale) {
         a.dialog.open = true; a.dialog.title = "Edit value";
         a.dialog.message = "Int tag 'intTag'"; a.dialog.pos = "SAVE"; a.dialog.neg = "CANCEL";
         render(a, dir + "/07_dialog_value.png");
+    }
+    {
+        // Value editor dengan IME aktif: kursor teks harus terlihat.
+        AppState a = baseState(w, h); a.scale = scale; a.screen = S_TREE;
+        a.valueOpen = true; a.valueIdx = 1; a.valueText = "42"; a.valueNumeric = true;
+        a.keypadOpen = true; a.keypadTarget = "value";
+        a.dialog.open = true; a.dialog.title = "Edit";
+        a.dialog.message = "Type: TAG_Int";
+        a.dialog.pos = "SAVE"; a.dialog.posAction = A_VALUE_SAVE;
+        a.dialog.neg = "CANCEL"; a.dialog.negAction = A_VALUE_CANCEL;
+        render(a, dir + "/15_value_caret.png");
     }
     {
         AppState a = baseState(w, h); a.scale = scale; a.screen = S_TREE;
