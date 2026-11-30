@@ -2239,7 +2239,7 @@ enum Act {
     A_NAV_MAP, A_NAV_WORLD_NBT, A_NAV_LOCAL_PLAYER, A_NAV_MULTIPLAYER,
     A_NAV_CHANGE_WORLD, A_NAV_OVERWORLD, A_NAV_NETHER, A_NAV_END,
     A_NAV_BIOMEDATA, A_NAV_PORTALS, A_NAV_ENTITIES, A_NAV_CUSTOM,
-    A_MAP_TAP, A_MAP_SELECT, A_MAP_ENTITIES, A_ENTITY_PICK,
+    A_MAP_TAP, A_MAP_SELECT, A_MAP_ENTITIES, A_ENTITY_PICK, A_PLAYER_PICK,
     A_HOME, A_HOME_CONFIRM, A_BACK,
 };
 
@@ -2403,6 +2403,8 @@ struct AppState {
     // bertumpuk, tag options). Offset ini menggulirnya tanpa mengubah state.
     int dialogListScroll = 0;
     int dialogListMax = 0;
+    // Kunci LevelDB "player_server_*" yang ditampilkan di dialog Multiplayer NBT.
+    std::vector<std::string> playerKeys;
     bool keypadShift = false;
     bool keypadNumeric = true;
     int64_t lastKeyMs = 0;
@@ -5883,6 +5885,76 @@ static void showEntityChoiceDialog(AppState& a, const std::string& title,
     }
 }
 
+// Buka kunci LevelDB apa pun di Tree Editor. Dipakai drawer (level.dat,
+// ~local_player, Overworld, …) dan daftar Multiplayer NBT. Parsing di worker
+// karena AutonomousEntities/player bisa beberapa MB.
+static void openDbKeyEditor(AppState& a, const std::string& dbkeyStr) {
+    appWorker().post([&a, dbkeyStr]() {
+        std::vector<uint8_t> dbkey(dbkeyStr.begin(), dbkeyStr.end());
+        std::vector<uint8_t> raw = ldbGet(dbkey);
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        if (raw.empty()) {
+            pushToast(a, "No NBT data found.", a.theme.onSurfaceMuted);
+            return;
+        }
+        nbt::ParseOptions opt;
+        auto r = nbt::parseBytes(raw.data(), raw.size(), dbkeyStr, opt);
+        if (!r.ok()) {
+            opt.skipHeader = true; opt.strictHeader = false;
+            r = nbt::parseBytes(raw.data(), raw.size(), dbkeyStr, opt);
+        }
+        if (!r.ok()) {
+            pushToast(a, "No NBT data found.", a.theme.error);
+            return;
+        }
+        a.ed = EditorState{};
+        a.ed.doc = std::move(r.value);
+        a.ed.path = dbkeyStr;
+        a.ed.open = true;
+        a.ed.dbBacked = true;        // Save harus ldbPut(key), bukan file
+        a.ed.dbKey = std::move(dbkey);
+        a.ed.pathIdx = {a.ed.doc.root};
+        setScreen(a, S_TREE);
+    });
+}
+
+// Tampilkan daftar kunci player_server_* sebagai dialog yang bisa digulir.
+// Dua fungsi: gather (butuh LevelDB) dan builder (murni, untuk tes host).
+static void buildPlayerDialog(AppState& a, std::vector<std::string> keys) {
+    static const std::string kPrefix = "player_server_";
+    a.playerKeys.clear();
+    for (auto& s : keys)
+        if (s.compare(0, kPrefix.size(), kPrefix) == 0) a.playerKeys.push_back(std::move(s));
+    if (a.playerKeys.empty()) {
+        pushToast(a, "No players found.", a.theme.onSurfaceMuted);   // pesan referensi
+        return;
+    }
+    openDialog(a, "Multiplayer NBT", "Select a player to edit",
+               "", 0, "CANCEL", A_DIALOG_NEG);
+    a.dialog.body.clear();
+    for (size_t i = 0; i < a.playerKeys.size(); ++i) {
+        std::string label = a.playerKeys[i].substr(kPrefix.size());
+        if (label.empty()) label = a.playerKeys[i];
+        ui::Node b;
+        b.kind = ui::Kind::Button;
+        b.rect = {24, 0, a.w - 48, 30};
+        b.text = gfx::ellipsizeForWidth(label, a.w - 80, 1);
+        b.bg = a.theme.surface; b.fg = a.theme.onSurface;
+        b.border = a.theme.outline; b.borderW = 1;
+        b.radius = 6; b.enabled = true;
+        b.action = A_PLAYER_PICK; b.index = (int)i;
+        a.dialog.body.push_back(b);
+    }
+}
+
+static void showMultiplayerDialog(AppState& a) {
+    auto keys = ldbIterate({'p','l','a','y','e','r','_','s','e','r','v','e','r','_'});
+    std::vector<std::string> decoded;
+    decoded.reserve(keys.size());
+    for (const auto& k : keys) decoded.emplace_back(k.begin(), k.end());
+    buildPlayerDialog(a, std::move(decoded));
+}
+
 inline void handleAction(AppState& a, int act) {
     std::string err;
     switch (act) {
@@ -6012,6 +6084,12 @@ inline void handleAction(AppState& a, int act) {
             if (!openEntityEditor(a, ent))
                 pushToast(a, "Could not open entity", a.theme.error);
             break; }
+        case A_PLAYER_PICK: {
+            if (a.ed.selected < 0 || a.ed.selected >= (int)a.playerKeys.size()) break;
+            std::string chosen = a.playerKeys[a.ed.selected];
+            closeDialog(a);
+            openDbKeyEditor(a, chosen);
+            break; }
         case A_NAV_CHANGE_WORLD:
             // Reference: closes the world and returns to MainActivity (home).
             a.drawerOpen = false;
@@ -6045,10 +6123,10 @@ inline void handleAction(AppState& a, int act) {
                 default: break;
             }
             if (act == A_NAV_MULTIPLAYER) {
-                auto players = ldbIterate({'p','l','a','y','e','r','_','s','e','r','v','e','r','_'});
-                if (players.empty()) pushToast(a, "No players found.", a.theme.onSurfaceMuted);
-                else pushToast(a, "Players: " + std::to_string(players.size()) +
-                                  " (tap a key to edit)", a.theme.primary);
+                // Sebelumnya hanya toast "Players: N (tap a key to edit)"
+                // tanpa daftar yang bisa disentuh — user mengira edit tidak
+                // tampil. Sekarang buka dialog daftar player yang bisa digulir.
+                showMultiplayerDialog(a);
                 break;
             }
             if (act == A_NAV_CUSTOM) {
@@ -6059,26 +6137,7 @@ inline void handleAction(AppState& a, int act) {
             }
             // AutonomousEntities / Overworld can be several MB.  Reading and
             // parsing them inline stalled input dispatch; do it on the worker.
-            std::string dbkeyStr(key);
-            appWorker().post([&a, dbkeyStr]() {
-                std::vector<uint8_t> dbkey(dbkeyStr.begin(), dbkeyStr.end());
-                std::vector<uint8_t> raw = ldbGet(dbkey);
-                std::lock_guard<std::mutex> lk(g_stateMutex);
-                if (raw.empty()) {
-                    pushToast(a, "No NBT data found.", a.theme.onSurfaceMuted);
-                    return;
-                }
-                auto r = nbt::parseBytes(raw.data(), raw.size(), dbkeyStr, nbt::ParseOptions{});
-                if (!r.ok()) { pushToast(a, "No NBT data found.", a.theme.error); return; }
-                a.ed = EditorState{};
-                a.ed.doc = std::move(r.value);
-                a.ed.path = dbkeyStr;
-                a.ed.open = true;
-                a.ed.dbBacked = true;        // Save must use ldbPut(key), not a file
-                a.ed.dbKey = std::move(dbkey);
-                a.ed.pathIdx = {a.ed.doc.root};
-                setScreen(a, S_TREE);
-            });
+            openDbKeyEditor(a, std::string(key));
             break; }
 
         case A_WORLD_EXPORT:
@@ -11438,6 +11497,33 @@ static ui::Node buildKeypadResult(AppState& a) {
               " path=" + std::to_string(pathFits ? 1 : 0));
     }
 
+    // M61: Multiplayer NBT harus menampilkan daftar player yang bisa dipilih,
+    // bukan hanya toast jumlah player (bug yang dilaporkan user).
+    {
+        AppState s = makeState(360, 780);
+        s.screen = S_MAP;
+        buildPlayerDialog(s, {
+            "player_server_aaa",
+            "player_server_bbb",
+            "ignored_key",
+            "player_server_ccc",
+        });
+        const bool opened = s.dialog.open && s.dialog.title == "Multiplayer NBT";
+        const bool listed = s.playerKeys.size() == 3 && s.dialog.body.size() == 3;
+        bool actions = true;
+        for (size_t i = 0; i < s.dialog.body.size(); ++i)
+            actions = actions && s.dialog.body[i].action == A_PLAYER_PICK &&
+                      s.dialog.body[i].index == (int)i;
+        const bool labelsOk = s.dialog.body[0].text.find("aaa") != std::string::npos &&
+                              s.dialog.body[0].text.find("player_server_") == std::string::npos;
+        check(opened && listed && actions && labelsOk,
+              "M61 multiplayer shows selectable player list",
+              "open=" + std::to_string(opened ? 1 : 0) +
+              " keys=" + std::to_string(s.playerKeys.size()) +
+              " rows=" + std::to_string(s.dialog.body.size()) +
+              " actions=" + std::to_string(actions ? 1 : 0));
+    }
+
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
     app::appWorker().stop();
     if (g_fail) std::exit(1);
@@ -11603,6 +11689,14 @@ static void run(const std::string& dir, int w, int h, int scale) {
         a.dialog.pos = "SAVE"; a.dialog.posAction = A_VALUE_SAVE;
         a.dialog.neg = "CANCEL"; a.dialog.negAction = A_VALUE_CANCEL;
         render(a, dir + "/15_value_caret.png");
+    }
+    {
+        // Multiplayer NBT: daftar player_server_* yang bisa dipilih.
+        AppState a = baseState(w, h); a.scale = scale; a.screen = S_MAP;
+        buildPlayerDialog(a, {"player_server_2533274791234567",
+                              "player_server_2533274797654321",
+                              "player_server_2533274790000001"});
+        render(a, dir + "/16_multiplayer.png");
     }
     {
         AppState a = baseState(w, h); a.scale = scale; a.screen = S_TREE;

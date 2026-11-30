@@ -1,6 +1,6 @@
 # Panduan Penggunaan NBT Editor
 
-Versi aplikasi: **1.7.27**.
+Versi aplikasi: **1.7.28**.
 Nama paket: `com.nbteditor`. Semua data diproses **di perangkat saja**, tanpa akses jaringan.
 
 ---
@@ -91,6 +91,11 @@ Dibuka lewat **Edit** pada world, atau **M → Show Map** di dalam world.
     Autonomous Entities NBT, Open Custom NBT
 
 Memilih salah satu file NBT akan membuka **Tree Editor**.
+
+**Multiplayer NBT** menampilkan dialog daftar pemain dari kunci `player_server_*` (ID/XUID).
+Tap salah satu ID untuk membuka NBT pemain tersebut di Tree Editor; daftar bisa digulir bila
+banyak pemain. Tombol **CANCEL** menutup dialog. Ini menggantikan perilaku lama yang hanya
+menampilkan toast "Players: N" tanpa daftar yang bisa dipilih.
 
 ---
 

@@ -7300,6 +7300,12 @@ Kode `DrawerActivity`:
 
 **STATUS (v1.7.15): hand-off MCPE mengikuti smali referensi `androidx/activity/f.smali`** — ACTION_VIEW dipaksa ke paket `com.mojang.minecraftpe` (tanpa chooser), MIME `application/x-mcworld`, grant baca eksplisit, `<queries>` untuk API 30+, dan status sukses hanya setelah penerima menerima Intent. File tetap di cache privat (`getCacheDir()/mcworld/`), bukan Download. Drag Show Map memakai centre `double` (fraksi blok tidak dibuang), wrapping teks memakai satu `gfx::wrapText()` + tinggi dari jumlah baris. Detail lengkap: `DOKUMENTASI.md` §18.
 
+**STATUS (v1.7.28): Multiplayer NBT diperbaiki.** Bug: tombol hanya memunculkan toast
+"Players: N (tap a key to edit)" tanpa daftar. Sekarang dialog "Multiplayer NBT" menampilkan
+semua kunci `player_server_*` (label = suffix ke-14, sama seperti `f0.b` referensi), bisa digulir,
+tap → `f0.a.f(fullKey)` ekuivalen (`openDbKeyEditor`) dengan save ke `ldbPut` kunci yang sama.
+Detail `DOKUMENTASI.md` §28; panduan `PANDUAN_PENGGUNAAN.md`. Tes host 64/64 + 96/96.
+
 **STATUS (v1.7.27): kursor teks + perbaikan layout.** Field Edit/Search menampilkan kursor
 berkedip 2 Hz di akhir teks yang terlihat (single-line ellipsis & multiline wrap). Dialog opsi
 panjang kini scrollable & hit-test ter-clip; tree indent dibatasi 5 level; Home/Worlds menyisipkan

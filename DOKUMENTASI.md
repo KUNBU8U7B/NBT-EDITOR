@@ -9992,6 +9992,33 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 28. Perbaikan bug Multiplayer NBT (patch 1.7.28)
+
+User melaporkan: "edit multiplayer nya tidak tampil".
+
+#### 28.1 Akar masalah
+`case A_NAV_MULTIPLAYER` hanya melakukan `ldbIterate("player_server_")` lalu
+`pushToast("Players: N (tap a key to edit)")` — **tidak ada daftar yang bisa disentuh**, sehingga
+edit pemain memang tidak pernah tampil.
+
+#### 28.2 Referensi `.xapk`
+`DrawerActivity.l()` memberi `nav_multiplayer_nbt` → fragment `f0.b` (RecyclerView). Prefix kunci
+`player_server_` (`LevelDB.c()`), label = `key.substring(14)` (ID/XUID), tap → `f0.a.f(fullKey)`
+(f0.a.java 16–22) yang memuat NBT dari LevelDB dan menyimpan balik ke kunci yang sama. Singleplayer
+langsung `f0.a.f("~local_player")` tanpa daftar. Tidak ada resolusi gamertag di referensi.
+
+#### 28.3 Perbaikan
+- Action baru `A_PLAYER_PICK`; `AppState.playerKeys` menyimpan kunci hasil iterasi.
+- `showMultiplayerDialog()` → `buildPlayerDialog()`: dialog "Multiplayer NBT" berisi baris ID
+  (tanpa prefix), masing-masing `A_PLAYER_PICK` + index; memakai viewport scroll dialog yang sudah
+  ada (M60), jadi puluhan pemain tetap bisa dipilih. Toast kosong = "No players found." (referensi).
+- `A_PLAYER_PICK` memanggil `openDbKeyEditor(fullKey)` — helper baru yang menggantikan duplikasi
+  worker code pada drawer (level.dat/~local_player/Overworld/dll). Parsing tetap di worker thread
+  dengan fallback header, lalu Tree Editor dengan `dbBacked=true` agar Save ke `ldbPut`.
+- Tes host **64/64 + 96/96**; M61 memastikan 3 kunci → 3 baris, action/index benar, prefix dibuang.
+- Render host `16_multiplayer.png`: dialog menampilkan 3 ID + CANCEL dengan rapi.
+- APK `out/NBTEditor.apk` **v1.7.28 (code 49)**.
+
 ### 27. Kursor teks & perbaikan layout lintas layar (patch 1.7.27)
 
 Permintaan: "saat mengedit tag ada kursor teksnya", "UI tidak sejajar, kurang interaktif, dan
