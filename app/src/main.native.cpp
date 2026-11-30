@@ -1845,7 +1845,8 @@ Result<void> writeFileAtomic(const std::string& path, const std::vector<uint8_t>
     // Imported worlds and NBT files must remain readable by other apps that
     // access the shared Android storage tree.
     (void)fchmod(fd, 0644);
-    size_t put = std::fwrite(bytes.data(), 1, bytes.size(), f);
+    // fwrite(nullptr, 1, 0, f) adalah UB menurut UBSan; lewati data kosong.
+    size_t put = bytes.empty() ? 0 : std::fwrite(bytes.data(), 1, bytes.size(), f);
     int flushed = std::fflush(f);
     int synced = fsync(fileno(f));
     int closed = std::fclose(f);
@@ -1962,19 +1963,30 @@ Result<void> createZip(const std::string& dir, const std::string& zipPath) {
     uint32_t crc_table_dummy = 0; (void)crc_table_dummy;
 
     for (auto& fp : files) {
+        // File runtime LevelDB bukan bagian dari world: jangan dikirim ke MCPE.
+        const std::string fn = fp.filename().string();
+        if (fn == "LOCK" || fn == "LOG" || fn.compare(0, 7, "LOG.old") == 0) continue;
         auto data = readFile(fp.string());
         if (!data.ok()) continue;
         std::string rel = fs::relative(fp, dir, ec).string();
         uint32_t crc = (uint32_t)crc32(0, data.value.data(), (uInt)data.value.size());
+        // ZIP method 8 = RAW deflate. compress2() menghasilkan zlib stream
+        // (header + adler32), yang membuat arsip rusak di reader Java/MCPE.
         std::vector<uint8_t> deflated;
-        uLongf bound = compressBound((uLong)data.value.size());
-        deflated.resize(bound);
-        if (compress2(deflated.data(), &bound, data.value.data(), (uLong)data.value.size(), 6) == Z_OK)
-            deflated.resize(bound);
-        else { deflated = data.value; bound = deflated.size(); }
-
-        uint16_t method = (bound < data.value.size()) ? 8 : 0;
-        std::vector<uint8_t> stored = (method == 8) ? deflated : data.value;
+        uLongf cap = compressBound((uLong)data.value.size()) + 16;
+        deflated.resize(cap);
+        z_stream zs{};
+        bool compressed = false;
+        if (deflateInit2(&zs, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) == Z_OK) {
+            zs.next_in = (Bytef*)data.value.data(); zs.avail_in = (uInt)data.value.size();
+            zs.next_out = deflated.data();         zs.avail_out = (uInt)cap;
+            int zr = deflate(&zs, Z_FINISH);
+            compressed = (zr == Z_STREAM_END && zs.total_out < data.value.size());
+            deflated.resize(zs.total_out);
+            deflateEnd(&zs);
+        }
+        uint16_t method = compressed ? 8 : 0;
+        std::vector<uint8_t> stored = compressed ? deflated : data.value;
         uint32_t lho = (uint32_t)ftell(out);
         // local file header
         uint8_t lh[30];
@@ -1982,7 +1994,8 @@ Result<void> createZip(const std::string& dir, const std::string& zipPath) {
         lh[4]=20; lh[5]=0;                                   // version needed
         lh[6]=0; lh[7]=0;                                    // flags
         lh[8]=(uint8_t)method; lh[9]=0;                     // method
-        lh[10]=lh[11]=lh[12]=lh[13]=0;                       // time/date
+        // DOS tanggal harus valid (bulan/hari 1..12/1..31). 1980-01-01.
+        lh[10]=0; lh[11]=0; lh[12]=0x21; lh[13]=0x00;         // time/date
         std::memcpy(lh + 14, &crc, 4);
         uint32_t csize32 = (uint32_t)stored.size(), usize32 = (uint32_t)data.value.size();
         std::memcpy(lh + 18, &csize32, 4);
@@ -2001,7 +2014,7 @@ Result<void> createZip(const std::string& dir, const std::string& zipPath) {
         ch[4]=20; ch[5]=0; ch[6]=20; ch[7]=0;
         ch[8]=ch[9]=0;
         ch[10]=(uint8_t)(r.csize < r.usize ? 8 : 0); ch[11]=0;
-        ch[12]=ch[13]=ch[14]=ch[15]=0;
+        ch[12]=0; ch[13]=0; ch[14]=0x21; ch[15]=0x00;         // 1980-01-01
         std::memcpy(ch + 16, &r.crc, 4);
         std::memcpy(ch + 20, &r.csize, 4);
         std::memcpy(ch + 24, &r.usize, 4);
@@ -11201,6 +11214,51 @@ static ui::Node buildKeypadResult(AppState& a) {
               "M58 all stacked entities listed (no 8-row cap)",
               "choices=" + std::to_string(s.entityChoices.size()) +
               " rows=" + std::to_string(s.dialog.body.size()));
+    }
+
+    // M59: .mcworld harus benar-benar valid: raw deflate, tanggal DOS sah,
+    // dan tidak menyertakan file runtime LevelDB (LOCK/LOG/LOG.old).
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path base = fs::temp_directory_path() / ("nbt_zip_valid_" + std::to_string((long)getpid()));
+        fs::remove_all(base, ec);
+        fs::create_directories(base / "db", ec);
+        std::vector<uint8_t> big(200000, 0x41);   // sangat kompresibel -> method 8
+        app::writeFileAtomic((base / "db" / "000001.ldb").string(), big);
+        app::writeText((base / "db" / "LOCK").string(), "");
+        app::writeText((base / "db" / "LOG").string(), "runtime");
+        app::writeText((base / "db" / "LOG.old").string(), "runtime");
+        app::writeText((base / "level.dat").string(), "level");
+        fs::path zip = base / "world.mcworld";
+        auto zr = app::createZip(base.string(), zip.string());
+        bool validDate = false, noRuntime = false, roundTrip = false, compressed = false;
+        if (zr.ok()) {
+            auto raw = app::readFile(zip.string());
+            if (raw.ok() && raw.value.size() > 32) {
+                // local header tanggal pada offset 12..13 = 0x21 0x00 (1980-01-01)
+                validDate = raw.value[12] == 0x21 && raw.value[13] == 0x00;
+            }
+            auto ents = app::unzip(zip.string());
+            if (ents.ok()) {
+                compressed = std::any_of(ents.value.begin(), ents.value.end(),
+                    [](const app::ZipEntry& e) { return e.name.find(".ldb") != std::string::npos; });
+                noRuntime = std::none_of(ents.value.begin(), ents.value.end(),
+                    [](const app::ZipEntry& e) {
+                        return e.name.find("LOCK") != std::string::npos ||
+                               e.name.find("LOG") != std::string::npos;
+                    });
+            }
+            auto ex = app::extractZip(zip.string(), (base / "out").string());
+            auto f = app::readFile((base / "out" / "db" / "000001.ldb").string());
+            roundTrip = ex.ok() && f.ok() && f.value == big;
+        }
+        check(validDate && noRuntime && roundTrip && compressed,
+              "M59 .mcworld zip valid (raw deflate, DOS date, no runtime files)",
+              "date=" + std::to_string(validDate ? 1 : 0) +
+              " runtime=" + std::to_string(noRuntime ? 1 : 0) +
+              " round=" + std::to_string(roundTrip ? 1 : 0) +
+              " comp=" + std::to_string(compressed ? 1 : 0));
     }
 
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);

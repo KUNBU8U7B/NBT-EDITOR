@@ -9992,6 +9992,35 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 26. Verifikasi akhir di Infinix — import MCPE berhasil (patch 1.7.26)
+
+**Hand-off masih gagal di v1.7.25** walaupun intent sudah sesuai referensi: MCPE terbuka di menu
+utama tanpa dialog import, dan tidak ada world baru. Audit ZIP `export.mcworld` menemukan tiga cacat:
+
+1. `compress2()` menghasilkan stream **zlib** (header + adler32), tetapi ditulis sebagai ZIP method 8
+   yang mensyaratkan **raw deflate**. `unzip -t` melaporkan `invalid compressed data to inflate`
+   pada hampir semua entry — inilah penyebab MCPE menolak world.
+2. Tanggal DOS ditulis `1980-00-00` (bulan/hari = 0, tidak valid) → sekarang `1980-01-01` (`0x21`).
+3. File runtime LevelDB `LOCK`, `LOG`, `LOG.old` ikut ter-zip (referensi tidak memilikinya) → dilewati.
+
+Perbaikan: `deflateInit2(..., -15, ...)` untuk raw deflate, tanggal DOS sah, skip file runtime,
+plus `fwrite()` pada data kosong dijaga (UBSan).
+
+**Verifikasi perangkat Infinix X6528B (v1.7.26, code 47):**
+- Sebelum hand-off: 4 world di MCPE. Sesudah: **5 world**, folder baru `qH3+I4T4FHs=` dengan
+  timestamp **14:13:28** = waktu tap "Open in Minecraft" (bukan nama yang kebetulan sama).
+- Isi world baru: `levelname.txt` = **H-S**, `level.dat` berisi `LevelName H-S` + `FlatWorldLayers`,
+  `db` **16 MB** (sama dengan sumber), `world_icon.jpeg` ada.
+- Tidak ada `.mcworld` baru di `/sdcard/Download`; file hanya di
+  `/sdcard/Android/data/com.nbteditor/files/export.mcworld`.
+- Show Map: jumlah marker naik **27 → 87 / 2337** (sesuai hitungan analisis `.xapk`),
+  tap marker membuka editor entity (`minecraft:camel`, 90 tag), marker spawn mengikuti
+  `SpawnX/SpawnZ`.
+- Sweep stabilitas: dialog ×12, tema ×8, drag peta ×12, dialog ×8, drawer ×8, tree 1416 tag,
+  rotasi, background/foreground, 60 tap acak, 12 cold start → **nol ANR/FATAL/tombstone**,
+  PSS ~14 MB.
+- Host: **64/64 + 94/94** ASan/UBSan (M59: ZIP valid, raw deflate, tanggal DOS, tanpa runtime file).
+
 ### 25. Audit fitur di Infinix + perbaikan hand-off & entity (patch 1.7.25)
 
 Diminta: "lakukan pengujian pada perangkat infinix, uji semua fitur", lalu "import world ke Minecraft

@@ -7300,6 +7300,13 @@ Kode `DrawerActivity`:
 
 **STATUS (v1.7.15): hand-off MCPE mengikuti smali referensi `androidx/activity/f.smali`** — ACTION_VIEW dipaksa ke paket `com.mojang.minecraftpe` (tanpa chooser), MIME `application/x-mcworld`, grant baca eksplisit, `<queries>` untuk API 30+, dan status sukses hanya setelah penerima menerima Intent. File tetap di cache privat (`getCacheDir()/mcworld/`), bukan Download. Drag Show Map memakai centre `double` (fraksi blok tidak dibuang), wrapping teks memakai satu `gfx::wrapText()` + tinggi dari jumlah baris. Detail lengkap: `DOKUMENTASI.md` §18.
 
+**STATUS (v1.7.26): import MCPE terverifikasi di perangkat.** Akar kegagalan bukan Intent, melainkan
+ZIP: `compress2()` (zlib) ditulis sebagai method 8 (raw deflate) sehingga rusak di reader MCPE,
+tanggal DOS `1980-00-00`, dan file runtime `LOCK`/`LOG` ikut ter-zip. Sekarang raw deflate
+(`deflateInit2 -15`), tanggal sah, runtime file dilewati. Di Infinix, world baru muncul dengan
+timestamp sesuai hand-off, `levelname` H-S, db 16 MB; marker entity 27 → 87/2337. Detail:
+`DOKUMENTASI.md` §26. Tes host 64/64 + 94/94.
+
 **STATUS (v1.7.25): hand-off MCPE & entity map sesuai referensi.** Hand-off sekarang memakai
 `getExternalFilesDir(null)/export.mcworld` + content Uri `/export.mcworld`, `exported=false`, tanpa
 gate `resolveActivity`/`getApplicationInfo`, dan tanpa penghapusan file lama (`androidx.activity.f.run()`).
