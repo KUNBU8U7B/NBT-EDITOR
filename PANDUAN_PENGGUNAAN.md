@@ -1,6 +1,6 @@
 # Panduan Penggunaan NBT Editor
 
-Versi aplikasi: **1.7.29**.
+Versi aplikasi: **1.7.30**.
 Nama paket: `com.nbteditor`. Semua data diproses **di perangkat saja**, tanpa akses jaringan.
 
 ---
@@ -39,10 +39,15 @@ Nama paket: `com.nbteditor`. Semua data diproses **di perangkat saja**, tanpa ak
 ### 3.2 Membuat flat world
 - Di daftar world, tekan tombol **N** (kanan bawah).
 - Atur:
-  - **Biome** — tekan barisnya untuk berganti biome (Plains, Desert, dst).
-  - **Add bedrock base layer** — menambahkan lapisan bedrock dasar.
-  - **Flat World Layers** — tiap lapisan bisa diatur ketebalannya dengan tombol **^** / **v**.
-  - **Add layer** — menambah lapisan baru (maksimal total ketebalan 384).
+  - **Biome** — tekan barisnya untuk berganti biome (Plains, Desert, dst). ID biome asli.
+  - **Prevent Slimes from Spawning** — menambah lapisan **air** di bawah agar slime tidak spawn
+    (sama seperti referensi). Bukan menambahkan bedrock.
+  - **Flat World Layers** — daftar ditampilkan dari atas ke bawah. Tekan baris untuk mengatur
+    ketebalan, geser **^** / **v** untuk mengubah urutan, dan hapus layer bila perlu. Saat menulis
+    `FlatWorldLayers`, urutan disimpan **bottom→top** (sesuai Minecraft & referensi).
+  - **Add layer** — buka pemilih blok, pilih blok apa saja, ditambahkan ketebalan 1 di atas.
+    Ketebalan tiap lapisan integer ≥1; **total maksimal 384**.
+- Urutan bawah→atas di dunia: bedrock dulu, lalu lapisan berikutnya, grass/top paling atas.
 - Tekan **OK** di kanan atas.
 - World baru dibuat sebagai `CustomFlatWorld`, atau `CustomFlatWorld_1`, `_2`, … bila nama itu
   sudah dipakai. World lama **tidak akan ditimpa**.

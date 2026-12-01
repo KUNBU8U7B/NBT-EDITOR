@@ -9992,6 +9992,40 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 30. Create Flat World diselaraskan penuh dengan .xapk (patch 1.7.30)
+
+Permintaan: "ada bug di create flat world soalnya urutan blok tidak tepat selain itu untuk penambahan
+lapisan itu salah banget tolong kamu samakan create flat world dengan .xapk".
+
+Audit membandingkan dengan `com.hextetrahedral.minetuner.app.CreateWorldActivity` + `d1.b.a/g`.
+Temuan kunci referensi (`d1.b.smali`):
+- Daftar pengguna **top→bottom**, lalu `Collections.reverse` → `block_layers` **bottom→top**.
+- `FlatWorldLayers` String `{"biome_id","block_layers":[{"block_name","count"}],"encoding_version":6,
+  "structure_options":null,"world_version":"version.post_1_18"}`; `Generator`=2; header LE v8.
+- Default `[grass_block1, dirt1, bedrock1]` → emitted `[bedrock,dirt,grass_block]`.
+- **Tidak ada "Add bedrock base layer".** Checkbox referensi = **"Prevent Slimes from Spawning"**;
+  flag menambah **`minecraft:air`** pad (jika `sum<104` → `104-sum`, plus 1 bila total==1) **bukan
+  bedrock**; lalu reverse.
+- **Add layer** membuka `pick_block_dialog` (block registry `t.c`, 1181 blok, searchable), tambah
+  count 1; remove tak wajib min1; reorder drag; count int≥1; total ≤384; `biome_id`=id biome asli.
+
+Perbaikan kita:
+1. `orderedFlatLayers()`: top→bottom + AIR pad + reverse (selaras `d1.b.g`); output `block_layers`
+   bottom→top. Tes M67.
+2. Default `[grass_block1, dirt1, bedrock1]` → `[bedrock,dirt,grass]`.
+3. `flatBaseLayer` → `flatPreventSlimes`; label **"Prevent Slimes from Spawning"**; tidak lagi
+   menambah bedrock; total check tidak lagi +1.
+4. `A_FLAT_ADD_LAYER` tidak lagi auto-rotate; membuka dialog pilih blok; `A_FLAT_BLOCK_PICK`
+   menambah blok terpilih count 1.
+5. `kFlatBlocks` → `#include "flat_blocks.inc"`, **1181 blok** dari `t.c` referensi.
+6. `kFlatBiomes` → `FlatBiome{name,id}` dengan id biome Minecraft asli (bukan indeks).
+7. `A_FLAT_DEL_LAYER` boleh kosong; `A_FLAT_CREATE` memeriksa "Please select at least one layer,
+   air also works."; ketebalan per-layer int≥1 (tanpa cap per-layer; total ≤384); pesan referensi.
+8. `biome_id` memakai id biome; `db/` folder dibuat; `levelname`/`level.dat` seperti sebelumnya.
+9. (Ketebalan keypad: `A_FLAT_APPLY`.) Panduan `PANDUAN_PENGGUNAAN.md` diperbarui.
+
+Host **64/64 + 102/102**. APK `out/NBTEditor.apk` **v1.7.30 (code 51)**.
+
 ### 29. Bug hunt tersembunyi — hardening lintas modul (patch 1.7.29)
 
 Permintaan: "cari bug aplikasi yang masih tersembunyi". Audit paralel: logika NBT/state, Java/JNI

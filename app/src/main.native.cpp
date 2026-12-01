@@ -2250,7 +2250,7 @@ enum Act {
     // flat world
     A_FLAT_ADD_LAYER, A_FLAT_EDIT_LAYER, A_FLAT_DEL_LAYER,
     A_FLAT_BIOME, A_FLAT_CREATE, A_FLAT_TOGGLE_BASE, A_FLAT_LAYER_UP,
-    A_FLAT_LAYER_DOWN,
+    A_FLAT_LAYER_DOWN, A_FLAT_BLOCK_PICK,
     // misc
     A_TOGGLE_THEME, A_HELP,
     A_MENU_OPEN, A_MENU_CLOSE,
@@ -2405,7 +2405,7 @@ struct AppState {
     bool flatOpen = false;
     std::vector<FlatLayer> flatLayers;
     int flatBiome = 1;                // plains
-    bool flatBaseLayer = true;
+    bool flatPreventSlimes = false;   // referensi "Prevent Slimes from Spawning"
     std::string flatDraft;           // thickness input buffer
     // rename dialog
     bool renameOpen = false;
@@ -3152,31 +3152,21 @@ uint32_t cloneNode(AppState& a, uint32_t srcIdx) {
 
 // ---- flat-world template ---------------------------------------------------
 // Bedrock flat world JSON (reference format, ANALYSIS.md §4.2).
-static const char* kFlatBiomes[] = {
-    "Ocean",           // 0
-    "Plains",          // 1
-    "Desert",          // 2
-    "Windswept Hills", // 3
-    "Forest",          // 4
-    "Taiga",           // 5
-    "Swamp",           // 6
-    "River",           // 7
-    "Nether Wastes",   // 8
-    "The End",         // 9
-    "Snowy Beach",     // 10
-    "Badlands",        // 11
-    "Jungle",          // 12
-    "Savanna",         // 13
-    "Mushroom Fields", // 14
-    "Cherry Grove",    // 15
+// {nama, Minecraft biome id}. id harus id biome asli, bukan indeks list,
+// kalau tidak urutan/id biome di FlatWorldLayers salah.
+struct FlatBiome { const char* name; int id; };
+static const FlatBiome kFlatBiomes[] = {
+    {"Ocean", 0},            {"Plains", 1},        {"Desert", 2},
+    {"Windswept Hills", 3},  {"Forest", 4},        {"Taiga", 5},
+    {"Swamp", 6},            {"River", 7},         {"Nether Wastes", 8},
+    {"The End", 9},          {"Snowy Beach", 26},  {"Badlands", 37},
+    {"Jungle", 21},          {"Savanna", 35},      {"Mushroom Fields", 14},
+    {"Cherry Grove", 192},
 };
 static const int kFlatBiomeCount = (int)(sizeof(kFlatBiomes) / sizeof(kFlatBiomes[0]));
 
-static const char* kFlatBlocks[] = {
-    "minecraft:bedrock", "minecraft:dirt", "minecraft:grass_block", "minecraft:sand",
-    "minecraft:gravel", "minecraft:stone", "minecraft:water", "minecraft:air",
-};
-static const int kFlatBlockCount = (int)(sizeof(kFlatBlocks) / sizeof(kFlatBlocks[0]));
+// Registri blok lengkap dari referensi (t.c). Dipakai picker flat world.
+#include "flat_blocks.inc"
 
 std::string buildFlatWorldJson(int biomeIdx, const std::vector<FlatLayer>& layers) {
     std::string j = "{\"biome_id\":";
@@ -3190,6 +3180,22 @@ std::string buildFlatWorldJson(int biomeIdx, const std::vector<FlatLayer>& layer
     }
     j += "],\"encoding_version\":6,\"structure_options\":null,\"world_version\":\"version.post_1_18\"}";
     return j;
+}
+
+// Selaras referensi d1.b.g: daftar pengguna top->bottom, lalu ditambah AIR
+// padding (Prevent Slimes / single-layer), lalu DIREVERSE menjadi bottom->top
+// untuk FlatWorldLayers. Tanpa ini urutan blok terbalik / salah tempat.
+std::vector<FlatLayer> orderedFlatLayers(std::vector<FlatLayer> layers,
+                                         bool preventSlimes) {
+    int64_t sum = 0;
+    for (auto& l : layers) sum += l.count;
+    if (preventSlimes && (sum - 65) < 39) {
+        int64_t air = 104 - sum;
+        if (air > 0) layers.push_back({"minecraft:air", air});
+    }
+    if (sum == 1) layers.push_back({"minecraft:air", 1});
+    std::reverse(layers.begin(), layers.end());
+    return layers;
 }
 
 nbt::Document newRootCompound(const std::string& name = "") {
@@ -4086,7 +4092,7 @@ ui::Node buildFlat(AppState& a) {
     ui::Node biomeRow = ui::panel({area.x, y, area.w, kRowH}, {
         ui::text({area.x + 12, y + 13, 70, 18}, "Biome", mutOf(a)),
         ui::button({area.x + 90, y + 7, area.w - 102, 30},
-                   kFlatBiomes[a.flatBiome], surfOf(a), th.primary, A_FLAT_BIOME),
+                   kFlatBiomes[a.flatBiome].name, surfOf(a), th.primary, A_FLAT_BIOME),
     });
     biomeRow.bg = surfOf(a); biomeRow.radius = 8;
     root.push_back(biomeRow);
@@ -4094,7 +4100,7 @@ ui::Node buildFlat(AppState& a) {
 
     // base-layer checkbox
     ui::Node baseRow = ui::checkbox({area.x, y, area.w, kRowH},
-        "Add bedrock base layer", a.flatBaseLayer, A_FLAT_TOGGLE_BASE);
+        "Prevent Slimes from Spawning", a.flatPreventSlimes, A_FLAT_TOGGLE_BASE);
     baseRow.bg = surfOf(a); baseRow.radius = 6;
     root.push_back(baseRow);
     y += kRowH + 8;
@@ -6252,8 +6258,9 @@ inline void handleAction(AppState& a, int act) {
             break; }
         case A_FLAT_APPLY: {
             int64_t v = a.flatDraft.empty() ? 0 : std::atoll(a.flatDraft.c_str());
-            if (v <= 0 || v > 384)
-                pushToast(a, "Thickness must be 1..384", a.theme.error);
+            // Referensi: integer >=1 per layer; hanya total <=384 di save.
+            if (v <= 0)
+                pushToast(a, "Please enter a valid integer value greater than 0.", a.theme.error);
             else if (a.ed.selected >= 0 && a.ed.selected < (int)a.flatLayers.size()) {
                 a.flatLayers[a.ed.selected].count = v;
                 pushToast(a, "Thickness updated", a.theme.success);
@@ -6509,8 +6516,10 @@ inline void handleAction(AppState& a, int act) {
 
         // ---------- worlds ----------
         case A_WORLD_CREATE:
-            a.flatLayers = {{"minecraft:bedrock", 1}, {"minecraft:dirt", 2}, {"minecraft:grass_block", 1}};
-            a.flatBiome = 1; a.flatBaseLayer = true;
+            // Urutan referensi top->bottom: grass, dirt, bedrock. Akan
+            // direverse saat menulis FlatWorldLayers.
+            a.flatLayers = {{"minecraft:grass_block", 1}, {"minecraft:dirt", 1}, {"minecraft:bedrock", 1}};
+            a.flatBiome = 1; a.flatPreventSlimes = false;
             setScreen(a, S_FLAT);
             break;
         case A_FAB_TOGGLE:
@@ -6864,22 +6873,51 @@ inline void handleAction(AppState& a, int act) {
             a.flatBiome = (a.flatBiome + 1) % kFlatBiomeCount;
             break;
         case A_FLAT_TOGGLE_BASE:
-            a.flatBaseLayer = !a.flatBaseLayer;
+            a.flatPreventSlimes = !a.flatPreventSlimes;
             break;
         case A_FLAT_ADD_LAYER: {
+            // Referensi membuka pick_block_dialog: pilih BLOK apa pun, lalu
+            // ditambahkan x1. Bukan mengisi otomatis dari daftar tetap.
             int64_t total = 0;
             for (auto& l : a.flatLayers) total += l.count;
             if (total >= 384) {
                 pushToast(a, "Total layer thickness exceeds the limit (384).", a.theme.error);
                 break;
             }
-            a.flatLayers.push_back({kFlatBlocks[(a.flatLayers.size()) % kFlatBlockCount], 1});
+            openDialog(a, "Add layer", "Pick a block for the new layer",
+                       "", 0, "CANCEL", A_DIALOG_NEG);
+            a.dialog.body.clear();
+            for (int i = 0; i < kFlatBlockCount; ++i) {
+                std::string nm = kFlatBlocks[i];
+                std::string label = nm;
+                if (label.compare(0, 10, "minecraft:") == 0) label = label.substr(10);
+                ui::Node b;
+                b.kind = ui::Kind::Button;
+                b.rect = {24, 0, a.w - 48, 30};
+                b.text = gfx::ellipsizeForWidth(label, a.w - 80, 1);
+                b.bg = a.theme.surface; b.fg = a.theme.onSurface;
+                b.border = a.theme.outline; b.borderW = 1;
+                b.radius = 6; b.enabled = true;
+                b.action = A_FLAT_BLOCK_PICK; b.index = i;
+                a.dialog.body.push_back(b);
+            }
+            break; }
+        case A_FLAT_BLOCK_PICK: {
+            if (a.ed.selected < 0 || a.ed.selected >= kFlatBlockCount) break;
+            int64_t total = 0;
+            for (auto& l : a.flatLayers) total += l.count;
+            if (total >= 384) {
+                pushToast(a, "Total layer thickness exceeds the limit (384).", a.theme.error);
+                closeDialog(a); break;
+            }
+            a.flatLayers.push_back({kFlatBlocks[a.ed.selected], 1});
+            closeDialog(a);
             break; }
         case A_FLAT_DEL_LAYER:
-            if (a.ed.selected >= 0 && a.ed.selected < (int)a.flatLayers.size()) {
-                if (a.flatLayers.size() > 1) a.flatLayers.erase(a.flatLayers.begin() + a.ed.selected);
-                else pushToast(a, "At least one layer is required.", a.theme.error);
-            }
+            // Referensi tidak memaksa minimal satu layer; kekosongan
+            // ditolak saat Save dengan pesan khusus.
+            if (a.ed.selected >= 0 && a.ed.selected < (int)a.flatLayers.size())
+                a.flatLayers.erase(a.flatLayers.begin() + a.ed.selected);
             break;
         case A_FLAT_LAYER_UP:
             if (a.ed.selected > 0 && a.ed.selected < (int)a.flatLayers.size())
@@ -6897,9 +6935,12 @@ inline void handleAction(AppState& a, int act) {
             }
             break;
         case A_FLAT_CREATE: {
+            if (a.flatLayers.empty()) {
+                pushToast(a, "Please select at least one layer, air also works.", a.theme.error);
+                break;
+            }
             int64_t total = 0;
             for (auto& l : a.flatLayers) total += l.count;
-            if (a.flatBaseLayer) total += 1;
             if (total > 384) {
                 pushToast(a, "Total layer thickness exceeds the limit (384).", a.theme.error);
                 break;
@@ -6921,18 +6962,21 @@ inline void handleAction(AppState& a, int act) {
                 }
             }
             ensureDir(dir);
+            ensureDir(joinPath(dir, "db"));   // LevelDB folder seperti referensi
             std::string lvlPath = joinPath(dir, "level.dat");
-            std::vector<FlatLayer> layers = a.flatLayers;
-            if (a.flatBaseLayer) layers.push_back({"minecraft:bedrock", 1});
+            // Urutan referensi: top->bottom pengguna -> AIR padding -> reverse
+            // menjadi bottom->top untuk FlatWorldLayers.
+            std::vector<FlatLayer> layers =
+                orderedFlatLayers(a.flatLayers, a.flatPreventSlimes);
             nbt::Document doc = newLevelDat(flatName);
             // set FlatWorldLayers
             bool found = false;
             for (auto& n : doc.arena) {
-                if (n.name == "FlatWorldLayers") { n.s = buildFlatWorldJson(a.flatBiome, layers); found = true; }
+                if (n.name == "FlatWorldLayers") { n.s = buildFlatWorldJson(kFlatBiomes[a.flatBiome].id, layers); found = true; }
             }
             if (!found) {
                 nbt::Node f; f.type = nbt::Type::String; f.name = "FlatWorldLayers";
-                f.s = buildFlatWorldJson(a.flatBiome, layers);
+                f.s = buildFlatWorldJson(kFlatBiomes[a.flatBiome].id, layers);
                 doc.arena[0].kids.push_back((uint32_t)doc.arena.size());
                 doc.arena.push_back(std::move(f));
             }
@@ -11580,6 +11624,8 @@ static ui::Node buildKeypadResult(AppState& a) {
         app::writeText((first / "levelname.txt").string(), "Original Flat");
         app::writeText((first / "keep.txt").string(), "unchanged");
 
+        s.flatLayers = {{"minecraft:grass_block", 1}, {"minecraft:bedrock", 1}};
+        s.flatBiome = 1;
         handleAction(s, A_FLAT_CREATE);
 
         const bool originalSafe = fs::exists(first / "keep.txt") &&
@@ -11818,6 +11864,39 @@ static ui::Node buildKeypadResult(AppState& a) {
                                            n.action == A_KEY_OPEN; });
         check(hasField, "M66 custom NBT dialog has an input field",
               "rows=" + std::to_string(body.size()));
+    }
+
+    // M67: urutan flat world selaras referensi d1.b.g — top->bottom pengguna,
+    // AIR padding opsional, direverse menjadi bottom->top untuk FlatWorldLayers.
+    {
+        // default referensi top->bottom: grass, dirt, bedrock
+        std::vector<FlatLayer> def = {
+            {"minecraft:grass_block", 1},
+            {"minecraft:dirt", 1},
+            {"minecraft:bedrock", 1},
+        };
+        auto out = orderedFlatLayers(def, false);
+        // tidak ada padding (sum=3 != 1, tidak preventSlimes); direverse:
+        bool reversed = out.size() == 3 &&
+                        out[0].block == "minecraft:bedrock" &&
+                        out[1].block == "minecraft:dirt" &&
+                        out[2].block == "minecraft:grass_block";
+        // sum==1 menambah AIR 1 -> setelah reverse ada di bawah.
+        std::vector<FlatLayer> one = {{"minecraft:grass_block", 1}};
+        auto padded = orderedFlatLayers(one, false);
+        bool airForSingle = padded.size() == 2 &&
+                            padded[0].block == "minecraft:air" &&
+                            padded[0].count == 1 &&
+                            padded[1].block == "minecraft:grass_block";
+        // preventSlimes pada sum kecil menambah AIR (104-sum).
+        auto slime = orderedFlatLayers(one, true);
+        // Hitung harus cocok dengan referensi: AIR(103) + AIR(1) + grass = 3 layer.
+        check(reversed && airForSingle && slime.size() == 3,
+              "M67 flat world ordering + air padding",
+              "rev=" + std::to_string(reversed ? 1 : 0) +
+              " single=" + std::to_string(airForSingle ? 1 : 0) +
+              " slime=" + std::to_string(slime.size()) +
+              " air0=" + std::to_string(slime.empty() ? -1 : slime[0].count));
     }
 
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);

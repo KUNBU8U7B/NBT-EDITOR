@@ -7300,6 +7300,12 @@ Kode `DrawerActivity`:
 
 **STATUS (v1.7.15): hand-off MCPE mengikuti smali referensi `androidx/activity/f.smali`** — ACTION_VIEW dipaksa ke paket `com.mojang.minecraftpe` (tanpa chooser), MIME `application/x-mcworld`, grant baca eksplisit, `<queries>` untuk API 30+, dan status sukses hanya setelah penerima menerima Intent. File tetap di cache privat (`getCacheDir()/mcworld/`), bukan Download. Drag Show Map memakai centre `double` (fraksi blok tidak dibuang), wrapping teks memakai satu `gfx::wrapText()` + tinggi dari jumlah baris. Detail lengkap: `DOKUMENTASI.md` §18.
 
+**STATUS (v1.7.30): Create Flat World diselaraskan penuh.** `orderedFlatLayers` = referensi `d1.b.g`
+(reverse + `minecraft:air` pad / Prevent Slimes); `FlatWorldLayers` bottom→top; `Generator`=2; default
+`[grass,dirt,bedrock]`; `flatPreventSlimes`; add-layer picker `pick_block_dialog` ekuivalen;
+`flat_blocks.inc` 1181 blok; `FlatBiome{name,id}` id asli; total ≤384, count ≥1, `db/`. Detail
+`DOKUMENTASI.md` §30. Tes host 64/64 + 102/102.
+
 **STATUS (v1.7.29): bug hunt tersembunyi.** Perbaikan: dialog-mode cleanup (BACK/CANCEL),
 Custom NBT field + Apply ketebalan, scroll reset/ Modal barrier, long-press fallback, Save-As target
 eksplisit, sanitasi indeks undo, parsing DB di worker, presisi Float/Double, list End→Byte,
