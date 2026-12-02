@@ -9992,6 +9992,25 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 33. Optimasi APK + Show Map chunk culling + stylesheet no-op (patch 1.7.34)
+
+Audit performa/UI lalu perbaikan. **Bukan klaim CSS penuh; UI masih C++ `ui::Node`.**
+
+- **Show Map**: render hanya chunk visible `c0..c1 × z0..z1`; decode request visible + **ring `kMapRing=1`**;
+  pending hanya key missing & tidak duplicate; `kMaxPending=96`; LevelDB/NBT worker `appWorker`; checkerboard.
+- **Chunk cache**: `g_mapChunks` bounded `kMapChunkCacheMax=1024`, **LRU evict**, tidak `clear()` all;
+  protected visible+ring keys; no full `std::vector<BlockColor>` copy per chunk per frame; `g_mapSubs` tidak unbounded
+  (`decodeChunkTop(..., nullptr)`, scratch per chunk); recheck `g_mapGeneration` sebelum insert stale; `clearMapCaches`.
+- **Markers**: `g_mapMarkers` ≤20000; **no deep copy** `EntityChoice` per frame; `g_markersMutex`; **cull offscreen**;
+  `stackCnt` hanya visible; tidak unbounded per-frame; badge konsisten; **A_MAP_ENTITIES** pakai koordinat block yang benar.
+- **Render tree**: `renderFrame` `std::make_shared<ui::Node>(std::move(page))`, no deep copy; **Scroll kid culling**;
+  `cachedTreeItems` `const&`; `applyTree` **no-op empty stylesheet** + skip hidden.
+- **Browser**: `app::dirSize` sekali di `listBrowseDir`, bukan per row per frame; `looksEncrypted` baca 8 byte magic saja;
+  `A_WORLD_EXPORT` duplicate-tap guard.
+- **Stylesheet Fase C** tetap; output identik jika `style.json` kosong; spacing/animation tetap.
+- `1.7.34` code `55`. Host **64/64 + 104/104**; `git diff --check`; emulator no app crash; **PSS ~42.3 MB / RSS ~171 MB**;
+  APK ~11.9 MB. Infinix physical verification pending.
+
 ### 32. Fase C — wiring penuh stylesheet + animasi (patch 1.7.33)
 
 Setelah Fase B, memulai Fase C sampai selesai.

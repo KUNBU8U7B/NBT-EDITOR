@@ -608,8 +608,18 @@ inline void applyComponent(ui::Node& n, const ComponentStyle& c) {
 
 inline const Animation* findAnimation(const StyleSheet& sheet, const std::string& name);   // forward
 
+inline bool hasStyles(const StyleSheet& sheet) {
+    return sheet.button.set || sheet.buttonSecondary.set || sheet.card.set ||
+           sheet.field.set || sheet.dialog.set || sheet.fab.set || sheet.toast.set ||
+           sheet.treeRow.set || sheet.mapLegend.set || sheet.tagIcon.set || sheet.scrim.set ||
+           sheet.pressed.set || sheet.selected.set || sheet.disabled.set ||
+           !sheet.animations.empty();
+}
+
 // Walk tree: apply per-kind component styles + animations by node id.
 inline void applyTree(ui::Node& n, const StyleSheet& sheet, int64_t nowMs) {
+    if (!hasStyles(sheet)) return;   // default/empty stylesheet costs nothing
+    if (!n.visible) return;          // no work for hidden subtrees
     const bool reduced = sheet.reducedMotion;
     switch (n.kind) {
         case ui::Kind::Button: applyComponent(n, sheet.button); break;
@@ -627,7 +637,7 @@ inline void applyTree(ui::Node& n, const StyleSheet& sheet, int64_t nowMs) {
     if (!n.enabled) applyComponent(n, sheet.disabled);
 
     // animation bound by node id == animation name
-    if (!n.id.empty()) {
+    if (!n.id.empty() && !sheet.animations.empty()) {
         if (const Animation* anim = findAnimation(sheet, n.id)) {
             AnimatedStyle st; sample(*anim, nowMs, st, reduced);
             if (st.active) {

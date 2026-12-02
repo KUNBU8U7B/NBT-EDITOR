@@ -2150,11 +2150,18 @@ bool looksEncrypted(const fs::path& world) {
     fs::path db = world / "db";
     if (!fs::exists(db, ec)) return false;
     for (auto& f : fs::directory_iterator(db, ec)) {
-        auto bytes = readFile(f.path().string());
-        if (!bytes.ok() || bytes.value.size() < 8) continue;
+        std::error_code fec;
+        if (!f.is_regular_file(fec)) continue;
+        // Only the 8-byte magic matters; never slurp an entire LevelDB file.
+        FILE* fp = std::fopen(f.path().string().c_str(), "rb");
+        if (!fp) continue;
+        unsigned char magic[8] = {};
+        size_t got = std::fread(magic, 1, sizeof(magic), fp);
+        std::fclose(fp);
+        if (got < sizeof(magic)) continue;
         auto le32 = [&](size_t o) {
-            return (int32_t)((uint32_t)bytes.value[o] | ((uint32_t)bytes.value[o+1] << 8) |
-                             ((uint32_t)bytes.value[o+2] << 16) | ((uint32_t)bytes.value[o+3] << 24)); };
+            return (int32_t)((uint32_t)magic[o] | ((uint32_t)magic[o+1] << 8) |
+                             ((uint32_t)magic[o+2] << 16) | ((uint32_t)magic[o+3] << 24)); };
         if (le32(0) == 0 && le32(4) == -1680885252) return true;
     }
     return false;
@@ -2379,6 +2386,7 @@ struct AppState {
                                       // and only when the user opens the browser
     std::vector<std::string> browseEntries;
     std::vector<bool> browseIsDir;
+    std::vector<uint64_t> browseSizes;
     std::string pendingSavePath;
     // editor
     EditorState ed;
@@ -3019,6 +3027,7 @@ void listWorlds(AppState& a) {
 void listBrowseDir(AppState& a) {
     a.browseEntries.clear();
     a.browseIsDir.clear();
+    a.browseSizes.clear();
     std::error_code ec;
     fs::path dir(a.browseDir.empty() ? "/sdcard" : a.browseDir);
     if (!fs::exists(dir, ec)) {
@@ -3038,9 +3047,16 @@ void listBrowseDir(AppState& a) {
     });
     std::vector<std::string> ents;
     std::vector<bool> dirs;
-    for (size_t k : order) { ents.push_back(a.browseEntries[k]); dirs.push_back(a.browseIsDir[k]); }
+    std::vector<uint64_t> sizes;
+    for (size_t k : order) {
+        ents.push_back(a.browseEntries[k]);
+        dirs.push_back(a.browseIsDir[k]);
+        // Compute recursive size once when opening the directory, not per row per frame.
+        sizes.push_back(dirs.back() ? 0 : dirSize(a.browseEntries[k]));
+    }
     a.browseEntries = std::move(ents);
     a.browseIsDir = std::move(dirs);
+    a.browseSizes = std::move(sizes);
 }
 
 // ---- document open / save ---------------------------------------------------
@@ -3523,7 +3539,7 @@ std::vector<TreeEntry> buildVisibleTreeItems(const AppState& a) {
 inline uint64_t treeMix(uint64_t h, uint64_t v) {
     return h ^ (v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
 }
-std::vector<TreeEntry> cachedTreeItems(AppState& a) {
+const std::vector<TreeEntry>& cachedTreeItems(AppState& a) {
     uint64_t key = treeMix(0, a.ed.treeRev);
     key = treeMix(key, a.ed.filter.size());
     for (unsigned char c : a.ed.filter) key = treeMix(key, c);
@@ -3841,7 +3857,7 @@ ui::Node buildBrowser(AppState& a) {
                      gfx::ellipsizeForWidth(baseName(p) + (isDir ? "/" : ""),
                                             a.w - kPad * 2 - 132, 1), fgOf(a)),
             ui::text({a.w - kPad - 96, dy + 13, 96, 18},
-                      isDir ? "" : gfx::humanSize(app::dirSize(p)), mutOf(a)),
+                      isDir ? "" : gfx::humanSize(k < a.browseSizes.size() ? a.browseSizes[k] : 0), mutOf(a)),
         });
         row.bg = surfOf(a); row.radius = 8;
         row.action = isDir ? A_BROWSE_OPEN : A_FILE_SELECT;
@@ -3919,7 +3935,7 @@ ui::Node buildTree(AppState& a) {
     // pathIdx dipakai bila pemanggil lama men-setnya secara eksplisit.
     std::vector<uint32_t> crumbPath = a.ed.pathIdx;
     if (crumbPath.size() <= 1 && a.ed.selected >= 0) {
-        const auto selEntries = cachedTreeItems(a);
+        const auto& selEntries = cachedTreeItems(a);
         if (a.ed.selected < (int)selEntries.size()) {
             const TreeEntry& se = selEntries[a.ed.selected];
             if (se.kind == TreeEntryKind::Node && se.nodeIndex < d.arena.size())
@@ -4020,7 +4036,7 @@ ui::Node buildTree(AppState& a) {
     }
 
     // rows
-    std::vector<TreeEntry> entries = cachedTreeItems(a);
+    const auto& entries = cachedTreeItems(a);
     std::vector<ui::Node> rows;
     int rowY = y - a.scrollY;
     for (size_t k = 0; k < entries.size(); ++k) {
@@ -4289,6 +4305,43 @@ static std::unordered_map<uint64_t, std::pair<int,int>> g_mapPending;
 static std::atomic<bool> g_mapPrefetchScheduled{false};
 static std::atomic<uint64_t> g_mapGeneration{0};
 
+// Show Map chunk cache policy.  Render only the visible chunks; decode a small
+// surrounding ring so panning is smooth.  Bounded LRU eviction instead of
+// clearing every cached chunk when the map gets warm.
+constexpr int kMapRing = 1;                 // one surrounding chunk on each side
+constexpr int kMaxPending = 96;             // bounded pending decode requests
+constexpr size_t kMapChunkCacheMax = 1024;  // ~768 KiB BlockColor data
+static std::unordered_map<uint64_t, uint64_t> g_mapChunkLastUsed;
+static std::unordered_set<uint64_t> g_mapProtectedKeys;
+static uint64_t g_mapChunkClock = 0;
+
+inline uint64_t mapChunkKey(int cx, int cz) {
+    return ((uint64_t)(uint32_t)cx << 32) | (uint32_t)cz;
+}
+
+void touchMapChunkLocked(uint64_t key) {
+    g_mapChunkLastUsed[key] = ++g_mapChunkClock;
+}
+
+void evictMapChunksLocked() {
+    while (g_mapChunks.size() > kMapChunkCacheMax) {
+        uint64_t victim = 0;
+        uint64_t best = ~uint64_t(0);
+        bool found = false;
+        for (const auto& kv : g_mapChunks) {
+            const uint64_t key = kv.first;
+            if (g_mapProtectedKeys.count(key)) continue;
+            uint64_t used = 0;
+            auto it = g_mapChunkLastUsed.find(key);
+            if (it != g_mapChunkLastUsed.end()) used = it->second;
+            if (!found || used < best) { best = used; victim = key; found = true; }
+        }
+        if (!found) break;   // protected visible+ring chunks may exceed cap safely
+        g_mapChunks.erase(victim);
+        g_mapChunkLastUsed.erase(victim);
+    }
+}
+
 // Entity markers from LevelDB "digp" keys (reference d0.e.b / s.a.c).
 using EntityMarker = EntityChoice;
 static std::vector<EntityMarker> g_mapMarkers;
@@ -4388,6 +4441,7 @@ static void clearMapCaches() {
     // g_mapSubs is worker-owned: never clear it from the render thread.
     // The worker clears its own cache when the generation changes.
     g_mapChunks.clear(); g_mapPending.clear();
+    g_mapChunkLastUsed.clear(); g_mapProtectedKeys.clear();
     g_mapGeneration.fetch_add(1);
     g_mapPrefetchScheduled.store(false);
 }
@@ -4410,11 +4464,18 @@ static void prefetchMapChunks() {
             key = it->first; cx = it->second.first; cz = it->second.second;
             g_mapPending.erase(it);
         }
-        auto colors = decodeChunkTop(cx, cz, &g_mapSubs);   // worker-owned cache
+        auto colors = decodeChunkTop(cx, cz, nullptr);   // bounded per-chunk scratch; g_mapChunks caches result
         {
             std::lock_guard<std::mutex> lk(g_mapCacheMutex);
+            // A world change may have happened while LevelDB was decoding.
+            // Never publish stale chunks after clearMapCaches().
+            if (g_mapGeneration.load(std::memory_order_acquire) != gen) {
+                g_mapSubs.clear();
+                break;
+            }
             g_mapChunks[key] = std::move(colors);
-            if (g_mapChunks.size() > 512) g_mapChunks.clear();
+            touchMapChunkLocked(key);
+            evictMapChunksLocked();
         }
     }
     bool more;
@@ -4439,20 +4500,38 @@ inline void drawMapView(gfx::Canvas& c, AppState& a, Rect r) {
         int c0 = (int)std::floor(left / 16), c1 = (int)std::floor(right / 16);
         int z0 = (int)std::floor(top / 16),  z1 = (int)std::floor(bottom / 16);
         bool requested = false;
+        // Visible chunks are protected from eviction; a one-chunk ring is
+        // requested for smooth panning but is not rendered.
+        const int rc0 = c0 - kMapRing, rc1 = c1 + kMapRing;
+        const int rz0 = z0 - kMapRing, rz1 = z1 + kMapRing;
+        std::unordered_set<uint64_t> protectedKeys;
+        protectedKeys.reserve((size_t)((rc1 - rc0 + 1) * (rz1 - rz0 + 1)));
+        for (int cz = rz0; cz <= rz1; ++cz)
+            for (int cx = rc0; cx <= rc1; ++cx)
+                protectedKeys.insert(mapChunkKey(cx, cz));
+        {
+            std::lock_guard<std::mutex> lk(g_mapCacheMutex);
+            g_mapProtectedKeys = protectedKeys;
+        }
+
+        // Render ONLY visible chunks; request visible missing keys first.
         for (int cz = z0; cz <= z1; ++cz) for (int cx = c0; cx <= c1; ++cx) {
-            uint64_t key = ((uint64_t)(uint32_t)cx << 32) | (uint32_t)cz;
-            std::vector<BlockColor> colors;
+            const uint64_t key = mapChunkKey(cx, cz);
+            const BlockColor* colors = nullptr;   // no per-frame copy; read under mutex
             bool ready = false;
-            {
-                std::lock_guard<std::mutex> lk(g_mapCacheMutex);
-                auto it = g_mapChunks.find(key);
-                if (it != g_mapChunks.end()) { colors = it->second; ready = true; }
-                else if (g_mapPending.size() < 96) {
-                    g_mapPending[key] = {cx, cz};
-                    requested = true;
-                }
+            std::unique_lock<std::mutex> lk(g_mapCacheMutex);
+            auto it = g_mapChunks.find(key);
+            if (it != g_mapChunks.end()) {
+                colors = it->second.data();
+                ready = true;
+                touchMapChunkLocked(key);
+            } else if (!g_mapPending.count(key) && !g_mapChunks.count(key) &&
+                       g_mapPending.size() < kMaxPending) {
+                g_mapPending[key] = {cx, cz};
+                requested = true;
             }
             if (!ready) {
+                lk.unlock();
                 // Cheap placeholder: no LevelDB work on the render thread.
                 for (int lz = 0; lz < 16; ++lz) for (int lx = 0; lx < 16; ++lx) {
                     int px = r.x + (int)std::floor((cx * 16 + lx - left) * bpd);
@@ -4478,6 +4557,7 @@ inline void drawMapView(gfx::Canvas& c, AppState& a, Rect r) {
                     c.fill({px, py, pw, ph}, gfx::rgb(bc.r, bc.g, bc.b));
                 }
             }
+            lk.unlock();
             // chunk border + coordinate label (reference d0/a.a)
             int cxp = r.x + (int)std::floor((cx * 16 - left) * bpd);
             int cyp = r.y + (int)std::floor((cz * 16 - top) * bpd);
@@ -4489,34 +4569,51 @@ inline void drawMapView(gfx::Canvas& c, AppState& a, Rect r) {
                        gfx::rgb(0xff,0xff,0xff));
             }
         }
+        // Request the surrounding ring after visible keys; still bounded and
+        // skips already cached/pending chunks.  Ring keys are not rendered.
+        for (int cz = rz0; cz <= rz1; ++cz) for (int cx = rc0; cx <= rc1; ++cx) {
+            if (cx >= c0 && cx <= c1 && cz >= z0 && cz <= z1) continue;
+            const uint64_t key = mapChunkKey(cx, cz);
+            std::lock_guard<std::mutex> lk(g_mapCacheMutex);
+            if (!g_mapPending.count(key) && !g_mapChunks.count(key) &&
+                g_mapPending.size() < kMaxPending) {
+                g_mapPending[key] = {cx, cz};
+                requested = true;
+            }
+        }
         if (requested && !g_mapPrefetchScheduled.exchange(true))
             appWorker().post([]() { prefetchMapChunks(); });
         // PNG mob/player icons from the XAPK assets (42 device px @ scale 1).
         loadMapMarkersAsync();
-        std::vector<EntityMarker> markers;
-        {
-            std::lock_guard<std::mutex> lk(g_markersMutex);
-            markers = g_mapMarkers;
-        }
         const int ms = 14;   // design units == 42 device px at scale 3
         // Referensi menggambar tiap entity di posisi aslinya (tanpa jitter).
         // Kita menambah badge jumlah supaya tumpukan pada blok yang sama tetap
         // terlihat; semua entity tetap dipilih lewat dialog "ENTITIES".
+        // No full-list copy; no off-screen marker work.  Keep the mutex while
+        // reading the shared vector; count only visible stacked markers.
+        auto markerStackKey = [](const EntityMarker& m) -> uint64_t {
+            int64_t bx = (int64_t)std::floor(m.x * 1048576.0);
+            int64_t bz = (int64_t)std::floor(m.z * 1048576.0);
+            return ((uint64_t)(uint32_t)bx << 32) | (uint32_t)bz;
+        };
+        auto markerVisible = [&](const EntityMarker& m, int& px, int& py) -> bool {
+            px = r.x + (int)std::floor((m.x * 1048576.0 - left) * bpd);
+            py = r.y + (int)std::floor((m.z * 1048576.0 - top) * bpd);
+            return !(px + ms < r.x || py + ms < r.y || px > r.right() || py > r.bottom());
+        };
+        std::lock_guard<std::mutex> markersLk(g_markersMutex);
         std::unordered_map<uint64_t, int> stackCnt;
-        for (const auto& m : markers) {
-            int64_t bx = (int64_t)std::floor(m.x), bz = (int64_t)std::floor(m.z);
-            uint64_t sk = ((uint64_t)(uint32_t)bx << 32) | (uint32_t)bz;
-            ++stackCnt[sk];
+        for (const auto& m : g_mapMarkers) {
+            int px = 0, py = 0;
+            if (!markerVisible(m, px, py)) continue;
+            ++stackCnt[markerStackKey(m)];
         }
-        for (const auto& m : markers) {
-            int px = r.x + (int)std::floor((m.x * 1048576.0 - left) * bpd);
-            int py = r.y + (int)std::floor((m.z * 1048576.0 - top) * bpd);
-            if (px + ms < r.x || py + ms < r.y || px > r.right() || py > r.bottom()) continue;
+        for (const auto& m : g_mapMarkers) {
+            int px = 0, py = 0;
+            if (!markerVisible(m, px, py)) continue;
             auto img = gfx::loadAssetImage(std::string("entityIcons/") + m.icon);
             if (img->ok()) c.image({px - ms / 2, py - ms / 2, ms, ms}, *img);
-            int64_t bx = (int64_t)std::floor(m.x), bz = (int64_t)std::floor(m.z);
-            uint64_t sk = ((uint64_t)(uint32_t)bx << 32) | (uint32_t)bz;
-            const int cnt = stackCnt[sk];
+            const int cnt = stackCnt[markerStackKey(m)];
             if (cnt > 1) {
                 c.fill({px + ms - 7, py - 5, 12, 11}, gfx::rgb(0x18, 0x6a, 0x36));
                 c.text(px + ms - 5, py - 3, std::to_string(cnt),
@@ -4673,9 +4770,14 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
         case ui::Kind::Scroll:
             // Rows use absolute coordinates and may extend above/below the
             // viewport while scrolling.  Clip them so they cannot paint over
-            // the app bar, FABs, or another screen region.
+            // the app bar, FABs, or another screen region.  Skip offscreen
+            // children entirely to save software raster work; hit-testing still
+            // uses the full tree.
             c.pushClip(r);
-            for (const auto& k : n.kids) drawNode(c, th, k, depth + 1);
+            for (const auto& k : n.kids) {
+                if (k.rect.bottom() < r.y || k.rect.y > r.bottom()) continue;
+                drawNode(c, th, k, depth + 1);
+            }
             c.popClip();
             return;
         case ui::Kind::List:
@@ -4857,9 +4959,10 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     // the SAME hit-test tree, so what the user sees is exactly what they can
     // tap (audit finding A4/A5).
     AppState& mutRef = const_cast<AppState&>(a);
-    mutRef.uiRoot = std::make_shared<ui::Node>(page);
+    auto root = std::make_shared<ui::Node>(std::move(page));   // no deep copy for hit-test + draw
+    mutRef.uiRoot = root;
     g_renderState = &mutRef;
-    drawNode(canvas, a.theme, page, 0);
+    drawNode(canvas, a.theme, *root, 0);
     g_renderState = nullptr;
 
     // A modal layer must also be an input barrier.  Without this node the page
@@ -6329,8 +6432,8 @@ inline void handleAction(AppState& a, int act) {
             {
                 std::lock_guard<std::mutex> lk(g_markersMutex);
                 for (const auto& m : g_mapMarkers) {
-                    int64_t ex = (int64_t)std::floor(m.x);
-                    int64_t ez = (int64_t)std::floor(m.z);
+                    int64_t ex = (int64_t)std::floor(m.x * 1048576.0);
+                    int64_t ez = (int64_t)std::floor(m.z * 1048576.0);
                     int64_t mcx = (int64_t)std::floor((double)ex / 16.0);
                     int64_t mcz = (int64_t)std::floor((double)ez / 16.0);
                     if (mcx == cx && mcz == cz) choices.push_back(m);
@@ -6430,6 +6533,7 @@ inline void handleAction(AppState& a, int act) {
 
         case A_WORLD_EXPORT:
             a.drawerOpen = false;   // NavigationView closes on item selection
+            if (a.progressOpen) break;   // tap berulang tidak mengantri banyak zip
             if (a.ed.selected >= 0 && a.ed.selected < (int)a.worlds.size()) {
                 auto& w = a.worlds[a.ed.selected];
                 std::string dest = "/sdcard/Download";
