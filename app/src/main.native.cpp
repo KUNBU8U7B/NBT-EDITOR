@@ -1774,6 +1774,11 @@ inline void translateNodeRecursive(Node& n, int dx, int dy) {
 } // namespace ui
 
 // ============================================================================
+// Fase B — Stylesheet (main.hpp). Data-only style.json; renderer tidak berubah.
+// ============================================================================
+#include "main.hpp"
+
+// ============================================================================
 // L5 — APPLICATION LAYER (repositories, view models, background worker)
 // Owns all mutable state. Screens (L6) only read state and emit intents.
 // ============================================================================
@@ -4803,9 +4808,23 @@ inline void advanceDrawerAnimation(AppState& a) {
 }
 
 void rebuildBiomePicker(AppState& a);   // forward untuk renderFrame
+
+// Global stylesheet dari app/assets/style.json; kosong = identik seperti sebelum.
+style::StyleSheet g_style;
+static bool g_styleLoaded = false;
+void loadStyleSheetOnce() {
+    if (g_styleLoaded) return;
+    g_styleLoaded = true;
+    auto raw = app::readAssetBytes("style.json");
+    if (!raw.empty())
+        style::loadStyleJson(g_style, std::string(raw.begin(), raw.end()));
+}
+
 inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     drainNativeText(a);   // terapkan teks IME yang diantri di thread utama
+    loadStyleSheetOnce();
     a.theme = a.dark ? gfx::themeDark() : gfx::themeLight();
+    style::applyTheme(a.theme, g_style, a.dark);   // override opsional dari style.json
     g_caretActive.store(a.keypadOpen, std::memory_order_relaxed);
     g_caretOn.store((a.nowMs / 500) % 2 == 0, std::memory_order_relaxed);
     pruneTreeAnim(a);   // buang entri animasi lama (jika ada)
@@ -12016,6 +12035,62 @@ static ui::Node buildKeypadResult(AppState& a) {
               "count=" + std::to_string(kFlatBiomeCount) +
               " filtered=" + std::to_string(filtered ? 1 : 0) +
               " biome=" + std::to_string(s.flatBiome));
+    }
+
+    // M69: stylesheet — parse JSON-lite + applyTheme override + safe fallback.
+    {
+        style::StyleSheet sheet;
+        // empty file -> tetap default, tidak ada override
+        bool emptyOk = style::loadStyleJson(sheet, "{}");
+        // override theme + component + animasi + state
+        const std::string js = R"JSON({
+          "schemaVersion": 1,
+          "theme": { "default": "dark", "light": { "primary": "#112233", "surface": "#ffffff" },
+                     "dark": { "primary": [255,0,0,255] } },
+          "typography": { "glyphH": 20, "scale": 1.5 },
+          "spacing": { "kPad": 16, "kRowH": 52 },
+          "radius": { "button": 10 },
+          "components": { "button": { "radius": 9, "opacity": 0.5 }, "fab": { "size": 56 } },
+          "states": { "pressed": { "opacity": 0.8 } },
+          "animations": { "fade-in": { "durationMs": 200, "easing": "ease-out",
+                            "keyframes": [ {"at":0,"opacity":0}, {"at":1,"opacity":1} ] } },
+          "reducedMotion": false
+        })JSON";
+        bool ok = style::loadStyleJson(sheet, js);
+        // invalid JSON -> return false, sheet tidak berubah berbahaya
+        style::StyleSheet before = sheet;
+        bool badSafe = !style::loadStyleJson(sheet, "{ this is not json ");
+        bool safe = (sheet.schemaVersion == before.schemaVersion);
+
+        gfx::Theme th = gfx::themeLight();
+        style::applyTheme(th, sheet, false);   // light
+        bool lightOv = th.primary.r == 0x11 && th.primary.g == 0x22 && th.primary.b == 0x33;
+        gfx::Theme thd = gfx::themeDark();
+        style::applyTheme(thd, sheet, true);   // dark
+        bool darkOv = thd.primary.r == 255 && thd.primary.g == 0;
+
+        // easing + keyframe sampling
+        bool easeOk = style::ease("linear", 0.3) > 0.29 && style::ease("linear", 0.3) < 0.31;
+        style::AnimatedStyle st; style::Animation anim;
+        anim.durationMs = 100; anim.iterationCount = 1; anim.easing = "linear";
+        style::Keyframe k0; k0.at = 0; k0.hasOpacity = true; k0.opacity = 0;
+        style::Keyframe k1; k1.at = 1; k1.hasOpacity = true; k1.opacity = 1;
+        anim.keyframes = {k0, k1};
+        style::sample(anim, 50, st, false);
+        bool sampleOk = st.active && st.hasOpacity && st.opacity > 0.4 && st.opacity < 0.6;
+        style::sample(anim, 50, st, true);            // reduced motion
+        bool reducedOk = !st.active;
+
+        bool parsed = emptyOk && ok && badSafe && safe &&
+                      sheet.kPad == 16 && sheet.kRowH == 52 && sheet.radiusButton == 10 &&
+                      sheet.button.radius == 9 && sheet.fab.size == 56 &&
+                      sheet.glyphH == 20 && sheet.animations.size() == 1;
+        check(parsed && lightOv && darkOv && easeOk && sampleOk && reducedOk,
+              "M69 stylesheet json + applyTheme + animation sampling",
+              "parsed=" + std::to_string(parsed ? 1 : 0) +
+              " light=" + std::to_string(lightOv ? 1 : 0) +
+              " dark=" + std::to_string(darkOv ? 1 : 0) +
+              " sample=" + std::to_string(sampleOk ? 1 : 0));
     }
 
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);

@@ -1,6 +1,6 @@
 # Panduan Penggunaan NBT Editor
 
-Versi aplikasi: **1.7.31**.
+Versi aplikasi: **1.7.32**.
 Nama paket: `com.nbteditor`. Semua data diproses **di perangkat saja**, tanpa akses jaringan.
 
 ---

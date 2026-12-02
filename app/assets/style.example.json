@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "_comment": "Contoh stylesheet. Salin ke style.json. Semua field opsional; file kosong = default. Tidak ada kode.",
+
+  "theme": {
+    "default": "light",
+    "light": {
+      "primary": "#429e46", "onPrimary": "#ffffff",
+      "secondary": "#66bb6a", "background": "#f1f8e9", "surface": "#ffffff",
+      "onSurface": "#1b1b1b", "onSurfaceMuted": "#606a60", "outline": "#c6d6c6",
+      "error": "#b00020", "errorContainer": "#ffdada", "success": "#1b7f3b",
+      "scrim": [0, 0, 0, 64]
+    },
+    "dark": {
+      "primary": "#7cc07f", "onPrimary": "#081408", "secondary": "#579e5b",
+      "background": "#101410", "surface": "#1c211c", "onSurface": "#e6ece6",
+      "onSurfaceMuted": "#9aa69a", "outline": "#3a443a", "error": "#ffb4ab",
+      "success": "#7fd18a", "scrim": [0, 0, 0, 90]
+    }
+  },
+
+  "typography": { "glyphH": 18, "scale": 1.0, "bold": true },
+  "spacing": { "kPad": 12, "kRowH": 48, "kBarH": 76, "kTopInset": 24 },
+  "radius": { "button": 8, "card": 8, "dialog": 12, "field": 6, "fab": 26 },
+
+  "components": {
+    "button": { "radius": 8, "minTouch": 48, "padding": 12, "opacity": 1.0 },
+    "button.secondary": { "bg": "surface", "fg": "onSurface", "border": "outline", "borderW": 1 },
+    "card": { "bg": "surface", "radius": 8, "padding": 12 },
+    "field": { "bg": "background", "border": "outline", "radius": 6, "borderW": 1 },
+    "dialog": { "bg": "surface", "radius": 12, "size": 440 },
+    "fab": { "bg": "primary", "fg": "onPrimary", "size": 52, "radius": 26 },
+    "toast": { "bg": [32, 32, 32, 220], "radius": 8 },
+    "treeRow": { "size": 32, "padding": 4 },
+    "mapLegend": { "bg": [0, 0, 0, 150], "radius": 6 },
+    "tagIcon": { "size": 32, "padding": 4 },
+    "scrim": { "bg": [0, 0, 0, 90] }
+  },
+
+  "states": {
+    "pressed": { "opacity": 0.9, "transition": {"durationMs": 80} },
+    "selected": { "border": "primary", "borderW": 2 },
+    "disabled": { "opacity": 0.5 }
+  },
+
+  "transitions": { "default": { "durationMs": 150, "delayMs": 0, "easing": "ease-in-out" } },
+
+  "animations": {
+    "fade-in": {
+      "durationMs": 200, "easing": "ease-out",
+      "keyframes": [ {"at": 0, "opacity": 0}, {"at": 1, "opacity": 1} ]
+    },
+    "pulse": {
+      "durationMs": 1200, "iterationCount": "infinite", "direction": "alternate",
+      "keyframes": [ {"at": 0, "scale": 1}, {"at": 1, "scale": 1.06} ]
+    },
+    "slide-in-left": {
+      "durationMs": 220, "easing": "ease-out",
+      "keyframes": [ {"at": 0, "translateX": -24, "opacity": 0}, {"at": 1, "translateX": 0, "opacity": 1} ]
+    }
+  },
+
+  "reducedMotion": false
+}

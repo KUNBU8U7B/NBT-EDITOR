@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+
+  "_comment": "Stylesheet data untuk NBT Editor. Tidak ada kode. Lihat app/src/main.hpp & STYLE_SCHEMA.md. File kosong/partial = nilai default.",
+
+  "theme": {
+    "default": "light",
+    "light": {},
+    "dark": {}
+  },
+
+  "typography": { "glyphH": -1, "scale": -1, "bold": true },
+
+  "spacing": { "kPad": -1, "kRowH": -1, "kBarH": -1, "kTopInset": -1 },
+
+  "radius": { "button": -1, "card": -1, "dialog": -1, "field": -1, "fab": -1 },
+
+  "components": {
+    "button": {},
+    "button.secondary": {},
+    "card": {},
+    "field": {},
+    "dialog": {},
+    "fab": {},
+    "toast": {},
+    "treeRow": {},
+    "mapLegend": {},
+    "tagIcon": {},
+    "scrim": {}
+  },
+
+  "states": { "pressed": {}, "selected": {}, "disabled": {} },
+
+  "transitions": { "default": { "durationMs": 150, "delayMs": 0, "easing": "ease-in-out" } },
+  "animations": {},
+  "reducedMotion": false
+}

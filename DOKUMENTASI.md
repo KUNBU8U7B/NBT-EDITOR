@@ -9992,6 +9992,35 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 31. Fase B — Stylesheet `main.hpp` + `style.json` (patch 1.7.32)
+
+Setelah Fase A, memulai Fase B. `app/src/main.hpp` satu header khusus stylesheet + animasi. **Tidak ada
+HTML/CSS sungguhan; renderer native C++ tidak ditulis ulang.** Style file adalah data, tidak dieksekusi.
+
+#### 31.1 `main.hpp`
+- `namespace style`. JSON mini parser aman (`style::Json`): object/array/string/number/bool/null; tidak
+  eval; anti jahat/rusak; `nan`/inf ditolak; warna clamp; `schemaVersion`; key tak dikenal di-ignore;
+  `loadStyleJson`, `loadFile`, `loadAsset`. Defaults compiled; kosong = identik.
+- `StyleSheet`/`ComponentStyle`/`Animation`/`Keyframe`/`Transition`/`ThemeSet`.
+- `applyTheme(gfx::Theme&, sheet, dark)`, `applyComponent(ui::Node&, comp)`, `toGfx`, `findAnimation`.
+- Animasi CSS-like: `style::ease` (linear/ease/ease-in/ease-out/ease-in-out/cubic-bezier/steps),
+  `style::sample` keyframe + `AnimatedStyle`, `iterationCount`/infinite, reverse/alternate,
+  `reducedMotion`. `states` pressed/selected/disabled. (Wiring penuh ke renderer = Fase C.)
+- Warna `#RRGGBB`/`#RRGGBBAA`/`[r,g,b(,a)]`/token.
+
+#### 31.2 style file
+`app/assets/style.json` (dibundle, kosong = default); `app/assets/style.example.json`; `STYLE_SCHEMA.md`.
+`app::readAssetBytes("style.json")`. Presedensi default < asset < user < runtime.
+
+#### 31.3 Wired sekarang (Tingkat 0)
+`renderFrame()` memuat sekali lalu `style::applyTheme(a.theme, g_style, a.dark)`. Jadi `theme.light/dark`
+dari file mengubah `gfx::Theme`. Sisanya diparsing tersimpan; belum semua layout di-override.
+
+#### 31.4 Pengujian
+Host **64/64 + 104/104**; **M69** parse+applyTheme+animation. APK `out/NBTEditor.apk` **v1.7.32 (code 53)**,
+`assets/style.json` ter-package. Emulator: render normal tanpa crash. Versi **1.7.x**, bukan 1.8.0.
+**Fase C** berikutnya: `applyComponent`, spacing, wiring animasi ke `renderFrame`, reduced-motion, throttle.
+
 ### 30. Create Flat World diselaraskan penuh dengan .xapk (patch 1.7.30)
 
 Permintaan: "ada bug di create flat world soalnya urutan blok tidak tepat selain itu untuk penambahan
