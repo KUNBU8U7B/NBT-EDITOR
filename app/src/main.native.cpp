@@ -1579,8 +1579,13 @@ struct Node {
     std::string value;           // field value / selected label
     std::string imagePath;       // optional decoded image (world icon)
     Color bg{0, 0, 0, 0}, fg{0, 0, 0, 0}, accent{0, 0, 0, 0}, border{0, 0, 0, 0};
-    int radius = 0, pad = 0, borderW = 0;
+    int radius = 0, pad = 0, margin = 0, borderW = 0;
+    int minTouch = 0;
+    double opacity = 1.0;
     bool visible = true, enabled = true, selected = false, checked = false, expanded = false;
+    bool pressed = false;
+    std::string transition;
+    int durationMs = -1;
     bool multiline = false;
     bool centered = false;
     bool bold = false;           // faux bold for titles / primary labels
@@ -4955,7 +4960,7 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     }
     ui::Node page = buildScreen(a);
     // Fase C: terapkan stylesheet ke seluruh pohon + animasi berdasarkan id.
-    style::applyTree(page, g_style, a.nowMs);
+    style::applyTree(page, g_style, a.nowMs, a.theme);
     // Rotasi/perubahan ukuran bisa membuat scrollY lama melewati viewport baru
     // sampai baris hilang. Clamp di sini, bukan hanya saat gesture.
     if (ui::Node* sc = ui::findScrollAt(page, a.w / 2, a.h / 2)) {

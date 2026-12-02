@@ -219,6 +219,7 @@ struct ComponentStyle {
     bool set = false;
     // Color token / hex / raw. has* = apakah di-override.
     Color bg = rgba(0, 0, 0, 0), fg = rgba(0, 0, 0, 0), border = rgba(0, 0, 0, 0);
+    std::string bgToken, fgToken, borderToken;   // semantic token resolved at apply time
     bool hasBg = false, hasFg = false, hasBorder = false;
     int radius = -1;        // px/dp; -1 = inherit
     int padding = -1;
@@ -350,9 +351,11 @@ inline void parseComponent(const Json& j, ComponentStyle& c) {
     // bg/fg/border bisa token string atau warna mentah. Token diselesaikan di
     // apply time; di sini simpan raw bila bisa, else tandai token.
     if (auto* v = j.find("bg"))      { if (parseColor(*v, tmp)) { c.bg = tmp; c.hasBg = true; }
-                                       else if (v->type == Json::Str) { /* token */ c.hasBg = true; /* keep token elsewhere */ } }
-    if (auto* v = j.find("fg"))      { if (parseColor(*v, tmp)) { c.fg = tmp; c.hasFg = true; } }
-    if (auto* v = j.find("border"))  { if (parseColor(*v, tmp)) { c.border = tmp; c.hasBorder = true; } }
+                                       else if (v->type == Json::Str) { c.bgToken = v->str; c.hasBg = true; } }
+    if (auto* v = j.find("fg"))      { if (parseColor(*v, tmp)) { c.fg = tmp; c.hasFg = true; }
+                                       else if (v->type == Json::Str) { c.fgToken = v->str; c.hasFg = true; } }
+    if (auto* v = j.find("border"))  { if (parseColor(*v, tmp)) { c.border = tmp; c.hasBorder = true; }
+                                       else if (v->type == Json::Str) { c.borderToken = v->str; c.hasBorder = true; } }
     readInt(j, "radius", c.radius);
     readInt(j, "padding", c.padding);
     readInt(j, "margin", c.margin);
@@ -590,20 +593,48 @@ inline void applyTheme(gfx::Theme& theme, const StyleSheet& sheet, bool dark) {
     apply("success", theme.success);           apply("scrim", theme.scrim);
 }
 
-// Apply a component style onto a ui::Node (bg/fg/border/radius/padding...).
-inline void applyComponent(ui::Node& n, const ComponentStyle& c) {
+inline gfx::Color resolveThemeColor(const gfx::Theme* th, const std::string& name,
+                                    const gfx::Color& fallback) {
+    if (!th) return fallback;
+    if (name == "primary") return th->primary;
+    if (name == "onPrimary") return th->onPrimary;
+    if (name == "secondary") return th->secondary;
+    if (name == "background") return th->background;
+    if (name == "surface") return th->surface;
+    if (name == "onSurface") return th->onSurface;
+    if (name == "onSurfaceMuted") return th->onSurfaceMuted;
+    if (name == "outline") return th->outline;
+    if (name == "error") return th->error;
+    if (name == "errorContainer") return th->errorContainer;
+    if (name == "success") return th->success;
+    if (name == "scrim") return th->scrim;
+    return fallback;
+}
+
+// Apply a component style onto a ui::Node. No CSS cascade; per-kind component
+// applied after app building. Semantic color tokens resolve against gfx::Theme.
+inline void applyComponent(ui::Node& n, const ComponentStyle& c, const gfx::Theme* th = nullptr) {
     if (!c.set) return;
-    if (c.hasBg) n.bg = toGfx(c.bg);
-    if (c.hasFg) n.fg = toGfx(c.fg);
-    if (c.hasBorder) { n.border = toGfx(c.border); if (c.borderW < 0) n.borderW = 1; }
+    if (c.hasBg) n.bg = c.bgToken.empty() ? toGfx(c.bg) : resolveThemeColor(th, c.bgToken, n.bg);
+    if (c.hasFg) n.fg = c.fgToken.empty() ? toGfx(c.fg) : resolveThemeColor(th, c.fgToken, n.fg);
+    if (c.hasBorder) {
+        n.border = c.borderToken.empty() ? toGfx(c.border) : resolveThemeColor(th, c.borderToken, n.border);
+        if (c.borderW < 0) n.borderW = 1;
+    }
     if (c.radius >= 0) n.radius = c.radius;
     if (c.borderW >= 0) n.borderW = c.borderW;
+    if (c.padding >= 0) n.pad = c.padding;
+    if (c.margin >= 0) n.margin = c.margin;
+    if (c.minTouch >= 0) n.minTouch = c.minTouch;
     if (c.hasBold) n.bold = c.bold;
-    // opacity tidak ada di ui::Node; caller bisa menerapkan ke fg alpha bila perlu.
+    if (!c.transition.empty()) n.transition = c.transition;
+    if (c.durationMs >= 0) n.durationMs = c.durationMs;
     if (c.opacity >= 0) {
+        n.opacity = c.opacity;   // renderer combines with fg/bg alpha
         uint8_t a = (uint8_t)std::lround(c.opacity * 255);
         n.fg = gfx::rgba(n.fg.r, n.fg.g, n.fg.b, a);
     }
+    // size is applied by kinds that support sizing when set; rect remains stable for hit-test.
 }
 
 inline const Animation* findAnimation(const StyleSheet& sheet, const std::string& name);   // forward
@@ -617,39 +648,58 @@ inline bool hasStyles(const StyleSheet& sheet) {
 }
 
 // Walk tree: apply per-kind component styles + animations by node id.
-inline void applyTree(ui::Node& n, const StyleSheet& sheet, int64_t nowMs) {
+inline void applyTree(ui::Node& n, const StyleSheet& sheet, int64_t nowMs, const gfx::Theme& th) {
     if (!hasStyles(sheet)) return;   // default/empty stylesheet costs nothing
     if (!n.visible) return;          // no work for hidden subtrees
     const bool reduced = sheet.reducedMotion;
+    const gfx::Theme* pth = &th;
     switch (n.kind) {
-        case ui::Kind::Button: applyComponent(n, sheet.button); break;
-        case ui::Kind::Field:  applyComponent(n, sheet.field); break;
-        case ui::Kind::SearchField: applyComponent(n, sheet.field); break;
-        case ui::Kind::Checkbox: applyComponent(n, sheet.buttonSecondary); break;
-        case ui::Kind::TreeRow: applyComponent(n, sheet.treeRow); break;
+        case ui::Kind::Button:
+            applyComponent(n, sheet.button, pth);
+            if (n.selected) applyComponent(n, sheet.buttonSecondary, pth);
+            break;
+        case ui::Kind::Fab: applyComponent(n, sheet.fab, pth); break;
+        case ui::Kind::Field:  applyComponent(n, sheet.field, pth); break;
+        case ui::Kind::SearchField: applyComponent(n, sheet.field, pth); break;
+        case ui::Kind::Checkbox: applyComponent(n, sheet.buttonSecondary, pth); break;
+        case ui::Kind::TreeRow: applyComponent(n, sheet.treeRow, pth); break;
+        case ui::Kind::Dialog: applyComponent(n, sheet.dialog, pth); break;
+        case ui::Kind::Toast: applyComponent(n, sheet.toast, pth); break;
+        case ui::Kind::IconTile:
+        case ui::Kind::ImageTile: applyComponent(n, sheet.tagIcon, pth); break;
+        case ui::Kind::MapView: applyComponent(n, sheet.mapLegend, pth); break;
         case ui::Kind::Panel:
-            if (!n.id.empty()) { /* screen/panel ids not styled globally */ }
+        case ui::Kind::List:
+        case ui::Kind::Row:
+        case ui::Kind::Column:
+            applyComponent(n, sheet.card, pth);
+            if (n.kind == ui::Kind::Panel && n.action == 0 && n.bg.a == 0) { /* no */ }
             break;
         default: break;
     }
-    // selected state on interactive nodes
-    if (n.selected) applyComponent(n, sheet.selected);
-    if (!n.enabled) applyComponent(n, sheet.disabled);
+    // `card` is broad; `scrim` for modal panels/buttons is handled by renderFrame when appending.
+    // selected/checked states. `pressed` runtime set on touch-down.
+    if (n.selected || n.checked) applyComponent(n, sheet.selected, pth);
+    if (n.pressed) applyComponent(n, sheet.pressed, pth);
+    if (!n.enabled) applyComponent(n, sheet.disabled, pth);
 
-    // animation bound by node id == animation name
+    // animation bound by node id == animation name. `n.opacity` set here.
     if (!n.id.empty() && !sheet.animations.empty()) {
         if (const Animation* anim = findAnimation(sheet, n.id)) {
             AnimatedStyle st; sample(*anim, nowMs, st, reduced);
             if (st.active) {
-                if (st.hasOpacity) n.fg = gfx::rgba(n.fg.r, n.fg.g, n.fg.b,
-                                                    (uint8_t)std::lround(st.opacity * 255));
+                if (st.hasOpacity) {
+                    n.opacity = st.opacity;
+                    n.fg = gfx::rgba(n.fg.r, n.fg.g, n.fg.b,
+                                     (uint8_t)std::lround(st.opacity * 255));
+                }
                 if (st.hasBg) n.bg = toGfx(st.bg);
                 if (st.hasFg) n.fg = toGfx(st.fg);
-                // scale/translate/rotation need renderer support; exposed in st.
+                // scale/translate/rotation are sampled; renderer currently doesn't transform rect.
             }
         }
     }
-    for (auto& k : n.kids) applyTree(k, sheet, nowMs);
+    for (auto& k : n.kids) applyTree(k, sheet, nowMs, th);
 }
 
 inline const Animation* findAnimation(const StyleSheet& sheet, const std::string& name) {
