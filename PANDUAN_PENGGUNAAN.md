@@ -1,6 +1,6 @@
 # Panduan Penggunaan NBT Editor
 
-Versi aplikasi: **1.7.30**.
+Versi aplikasi: **1.7.31**.
 Nama paket: `com.nbteditor`. Semua data diproses **di perangkat saja**, tanpa akses jaringan.
 
 ---
@@ -39,7 +39,8 @@ Nama paket: `com.nbteditor`. Semua data diproses **di perangkat saja**, tanpa ak
 ### 3.2 Membuat flat world
 - Di daftar world, tekan tombol **N** (kanan bawah).
 - Atur:
-  - **Biome** — tekan barisnya untuk berganti biome (Plains, Desert, dst). ID biome asli.
+  - **Biome** — membuka **Pick a biome**: daftar biome lengkap yang bisa digulir + **cari**, id biome
+    asli. (Sebelumnya tombol memutar daftar pendek.)
   - **Prevent Slimes from Spawning** — menambah lapisan **air** di bawah agar slime tidak spawn
     (sama seperti referensi). Bukan menambahkan bedrock.
   - **Flat World Layers** — daftar ditampilkan dari atas ke bawah. Tekan baris untuk mengatur

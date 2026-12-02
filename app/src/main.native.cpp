@@ -2250,7 +2250,7 @@ enum Act {
     // flat world
     A_FLAT_ADD_LAYER, A_FLAT_EDIT_LAYER, A_FLAT_DEL_LAYER,
     A_FLAT_BIOME, A_FLAT_CREATE, A_FLAT_TOGGLE_BASE, A_FLAT_LAYER_UP,
-    A_FLAT_LAYER_DOWN, A_FLAT_BLOCK_PICK,
+    A_FLAT_LAYER_DOWN, A_FLAT_BLOCK_PICK, A_FLAT_BIOME_PICK, A_BIOME_SEARCH,
     // misc
     A_TOGGLE_THEME, A_HELP,
     A_MENU_OPEN, A_MENU_CLOSE,
@@ -2404,7 +2404,9 @@ struct AppState {
     // flat world builder
     bool flatOpen = false;
     std::vector<FlatLayer> flatLayers;
-    int flatBiome = 1;                // plains
+    int flatBiome = 1;                // Minecraft biome id (1 = plains), bukan indeks
+    std::string biomeFilter;          // pencarian pemilih biome
+    std::string biomeFilterBuilt;     // filter saat daftar terakhir dibangun
     bool flatPreventSlimes = false;   // referensi "Prevent Slimes from Spawning"
     std::string flatDraft;           // thickness input buffer
     // rename dialog
@@ -2567,6 +2569,38 @@ inline void zoomMapAt(AppState& a, float anchorPx, float anchorPy, float newScal
 // Guards AppState: the render thread owns it, but the worker thread also
 // touches it (import/export results), so every access is serialised.
 static std::mutex g_stateMutex;
+
+// IME text diterima di thread utama, ditaruh ke antri kecil dengan mutex
+// terpisah, lalu diterapkan oleh thread render di drainNativeText() (anti-ANR).
+static std::mutex g_textMutex;
+static std::vector<std::string> g_pendingText;
+
+static void applyNativeText(AppState& a, const std::string& text) {
+    if (!a.keypadOpen) return;   // IME bisa kirim setelah field ditutup
+    if (a.valueOpen)          a.valueText = text;
+    else if (a.addOpen)       a.addName = text;
+    else if (a.renameOpen)    a.renameName = text;
+    else if (a.customKeyOpen) a.customKey = text;
+    else if (a.keypadTarget == "flatThickness") a.flatDraft = text;
+    else if (a.keypadTarget == "biomeFilter")   a.biomeFilter = text;
+    else if (a.keypadTarget == "searchFilter") {
+        a.ed.filter = text;
+        a.ed.selected = -1;      // indeks baris lama tidak relevan lagi
+        a.scrollY = 0;
+        ++a.ed.treeRev;          // hasil pencarian harus segar
+    }
+}
+
+static void drainNativeText(AppState& a) {
+    std::vector<std::string> q;
+    {
+        std::lock_guard<std::mutex> lk(g_textMutex);
+        q.swap(g_pendingText);
+    }
+    if (q.empty()) return;
+    // Tiap callback berisi teks penuh; hanya pembaruan terakhir yang penting.
+    applyNativeText(a, q.back());
+}
 
 // getExternalFilesDir(null) dikirim dari MainActivity.onCreate(). Referensi
 // MineTuner+ menaruh export.mcworld di direktori ini (app-specific external),
@@ -3155,15 +3189,15 @@ uint32_t cloneNode(AppState& a, uint32_t srcIdx) {
 // {nama, Minecraft biome id}. id harus id biome asli, bukan indeks list,
 // kalau tidak urutan/id biome di FlatWorldLayers salah.
 struct FlatBiome { const char* name; int id; };
-static const FlatBiome kFlatBiomes[] = {
-    {"Ocean", 0},            {"Plains", 1},        {"Desert", 2},
-    {"Windswept Hills", 3},  {"Forest", 4},        {"Taiga", 5},
-    {"Swamp", 6},            {"River", 7},         {"Nether Wastes", 8},
-    {"The End", 9},          {"Snowy Beach", 26},  {"Badlands", 37},
-    {"Jungle", 21},          {"Savanna", 35},      {"Mushroom Fields", 14},
-    {"Cherry Grove", 192},
-};
-static const int kFlatBiomeCount = (int)(sizeof(kFlatBiomes) / sizeof(kFlatBiomes[0]));
+// Registri biome lengkap dari referensi (t.a). {nama, id biome Minecraft asli}.
+#include "flat_biomes.inc"
+
+// Nama biome dari id Minecraft; fallback ke id bila tidak dikenal.
+std::string biomeName(int id) {
+    for (int i = 0; i < kFlatBiomeCount; ++i)
+        if (kFlatBiomes[i].id == id) return kFlatBiomes[i].name;
+    return "Biome " + std::to_string(id);
+}
 
 // Registri blok lengkap dari referensi (t.c). Dipakai picker flat world.
 #include "flat_blocks.inc"
@@ -4092,7 +4126,7 @@ ui::Node buildFlat(AppState& a) {
     ui::Node biomeRow = ui::panel({area.x, y, area.w, kRowH}, {
         ui::text({area.x + 12, y + 13, 70, 18}, "Biome", mutOf(a)),
         ui::button({area.x + 90, y + 7, area.w - 102, 30},
-                   kFlatBiomes[a.flatBiome].name, surfOf(a), th.primary, A_FLAT_BIOME),
+                   biomeName(a.flatBiome), surfOf(a), th.primary, A_FLAT_BIOME),
     });
     biomeRow.bg = surfOf(a); biomeRow.radius = 8;
     root.push_back(biomeRow);
@@ -4768,7 +4802,9 @@ inline void advanceDrawerAnimation(AppState& a) {
     a.drawerScrollF += diff * k;
 }
 
+void rebuildBiomePicker(AppState& a);   // forward untuk renderFrame
 inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
+    drainNativeText(a);   // terapkan teks IME yang diantri di thread utama
     a.theme = a.dark ? gfx::themeDark() : gfx::themeLight();
     g_caretActive.store(a.keypadOpen, std::memory_order_relaxed);
     g_caretOn.store((a.nowMs / 500) % 2 == 0, std::memory_order_relaxed);
@@ -4776,6 +4812,12 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     advanceDrawerAnimation(a);
     canvas.setScale(a.scale > 0 ? a.scale : 1);
     canvas.clear(a.theme.background);
+    // Pemilih biome: bangun ulang hanya saat filter berubah (bukan tiap frame).
+    if (a.dialog.open && a.keypadTarget == "biomeFilter" && a.screen == S_FLAT &&
+        a.biomeFilter != a.biomeFilterBuilt) {
+        rebuildBiomePicker(a);
+        a.biomeFilterBuilt = a.biomeFilter;
+    }
     ui::Node page = buildScreen(a);
     // Rotasi/perubahan ukuran bisa membuat scrollY lama melewati viewport baru
     // sampai baris hilang. Clamp di sini, bukan hanya saat gesture.
@@ -5220,6 +5262,7 @@ void applyKey(AppState& a, const std::string& ch) {
     if (a.addOpen)            { a.addName += ch; return; }
     if (a.renameOpen)         { a.renameName += ch; return; }
     if (a.keypadTarget == "searchFilter") { a.ed.filter += ch; return; }
+    if (a.keypadTarget == "biomeFilter") { a.biomeFilter += ch; return; }
     if (a.keypadTarget == "flatThickness") {
         if (ch == " ") return;
         if (ch == "-" || ch == ".") return;         // thickness is a positive integer
@@ -5233,6 +5276,7 @@ void keypadClear(AppState& a) {
     else if (a.addOpen)       a.addName.clear();
     else if (a.renameOpen)    a.renameName.clear();
     else if (a.keypadTarget == "searchFilter") a.ed.filter.clear();
+    else if (a.keypadTarget == "biomeFilter") a.biomeFilter.clear();
     else if (a.keypadTarget == "flatThickness") a.flatDraft.clear();
 }
 
@@ -5241,6 +5285,7 @@ void openKeypadForActive(AppState& a);
 
 void keypadBackspace(AppState& a) {
     if (a.keypadTarget == "searchFilter" && !a.ed.filter.empty()) { a.ed.filter.pop_back(); return; }
+    if (a.keypadTarget == "biomeFilter" && !a.biomeFilter.empty()) { a.biomeFilter.pop_back(); return; }
     if (a.valueOpen && !a.valueText.empty())  { a.valueText.pop_back(); return; }
     if (a.addOpen && !a.addName.empty())      { a.addName.pop_back(); return; }
     if (a.renameOpen && !a.renameName.empty()){ a.renameName.pop_back(); return; }
@@ -6112,6 +6157,39 @@ static void showMultiplayerDialog(AppState& a) {
     buildPlayerDialog(a, std::move(decoded));
 }
 
+// Bangun ulang daftar biome (bisa difilter pencarian). Indeks baris =
+// indeks kFlatBiomes, bukan posisi terfilter, agar pemilihan akurat.
+void rebuildBiomePicker(AppState& a);   // forward
+void rebuildBiomePicker(AppState& a) {
+    a.dialog.body.clear();
+    // Cari di atas daftar (referensi memakai SearchView "Search biomes...").
+    {
+        ui::Node sf = ui::searchField({24, 0, a.w - 48, 34}, a.biomeFilter, A_BIOME_SEARCH);
+        sf.border = a.theme.outline; sf.borderW = 1;
+        a.dialog.body.push_back(sf);
+    }
+    std::string needle;
+    for (char ch : a.biomeFilter) needle += (char)std::tolower((unsigned char)ch);
+    for (int i = 0; i < kFlatBiomeCount; ++i) {
+        std::string name = kFlatBiomes[i].name;
+        std::string low = name;
+        for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+        if (!needle.empty() && low.find(needle) == std::string::npos) continue;
+        ui::Node b;
+        b.kind = ui::Kind::Button;
+        b.rect = {24, 0, a.w - 48, 30};
+        b.text = gfx::ellipsizeForWidth(name, a.w - 100, 1) +
+                 "  (id " + std::to_string(kFlatBiomes[i].id) + ")";
+        b.bg = a.theme.surface; b.fg = a.theme.onSurface;
+        b.border = a.theme.outline; b.borderW = 1;
+        b.radius = 6; b.enabled = true;
+        b.action = A_FLAT_BIOME_PICK; b.index = i;
+        a.dialog.body.push_back(b);
+    }
+    if (a.dialog.body.empty())
+        a.dialog.body.push_back(ui::text({24, 0, a.w - 48, 30}, "No biomes match", a.theme.onSurfaceMuted));
+}
+
 inline void handleAction(AppState& a, int act) {
     std::string err;
     switch (act) {
@@ -6869,9 +6947,25 @@ inline void handleAction(AppState& a, int act) {
             break;
 
         // ---------- flat world ----------
-        case A_FLAT_BIOME:
-            a.flatBiome = (a.flatBiome + 1) % kFlatBiomeCount;
-            break;
+        case A_FLAT_BIOME: {
+            // Referensi membuka pick_biome_dialog (scrollable + cari + semua
+            // biome + id asli), bukan memutar singkatan keyboard.
+            openDialog(a, "Pick a biome", "Search biomes...",
+                       "", 0, "CANCEL", A_DIALOG_NEG);
+            a.biomeFilter.clear();
+            rebuildBiomePicker(a);
+            openKeypad(a, "biomeFilter", false, "");
+            break; }
+        case A_FLAT_BIOME_PICK: {
+            if (a.ed.selected < 0 || a.ed.selected >= kFlatBiomeCount) break;
+            a.flatBiome = kFlatBiomes[a.ed.selected].id;   // id biome asli
+            closeDialog(a);
+            break; }
+        case A_BIOME_SEARCH: {
+            // keypad sudah dibuka saat dialog dibuka; jangan buka lagi di
+            // thread render selagi pegang mutex. Cukup rebuild daftar.
+            rebuildBiomePicker(a);
+            break; }
         case A_FLAT_TOGGLE_BASE:
             a.flatPreventSlimes = !a.flatPreventSlimes;
             break;
@@ -6972,11 +7066,11 @@ inline void handleAction(AppState& a, int act) {
             // set FlatWorldLayers
             bool found = false;
             for (auto& n : doc.arena) {
-                if (n.name == "FlatWorldLayers") { n.s = buildFlatWorldJson(kFlatBiomes[a.flatBiome].id, layers); found = true; }
+                if (n.name == "FlatWorldLayers") { n.s = buildFlatWorldJson(a.flatBiome, layers); found = true; }
             }
             if (!found) {
                 nbt::Node f; f.type = nbt::Type::String; f.name = "FlatWorldLayers";
-                f.s = buildFlatWorldJson(kFlatBiomes[a.flatBiome].id, layers);
+                f.s = buildFlatWorldJson(a.flatBiome, layers);
                 doc.arena[0].kids.push_back((uint32_t)doc.arena.size());
                 doc.arena.push_back(std::move(f));
             }
@@ -7846,22 +7940,11 @@ void Java_com_nbteditor_MainActivity_onNativeTextChanged(JNIEnv* env, jclass, js
     }
     const std::string text(chars);
     env->ReleaseStringUTFChars(s, chars);
-    std::lock_guard<std::mutex> lk(g_stateMutex);
-    AppState& a = g_state;
-    // IME bisa mengirim composing text setelah BACK/DONE menutup field.
-    // Jangan timpa buffer yang sudah tidak aktif.
-    if (!a.keypadOpen) return;
-    if (a.valueOpen)          a.valueText = text;
-    else if (a.addOpen)       a.addName = text;
-    else if (a.renameOpen)    a.renameName = text;
-    else if (a.customKeyOpen) a.customKey = text;
-    else if (a.keypadTarget == "flatThickness") a.flatDraft = text;
-    else if (a.keypadTarget == "searchFilter") {
-        a.ed.filter = text;
-        a.ed.selected = -1;          // indeks baris lama tidak relevan lagi
-        a.scrollY = 0;
-        ++a.ed.treeRev;              // hasil pencarian harus segar
-    }
+    // ANTI-ANR (audit N4): jangan mengunci g_stateMutex di thread utama sambil
+    // Android mencoba mendispatch key event. Cukup antri pada mutex kecil;
+    // thread render menerapkannya di drainNativeText().
+    std::lock_guard<std::mutex> tlk(g_textMutex);
+    g_pendingText.push_back(text);
 }
 
 // Sama seperti referensi: <external-files>/export.mcworld. Fallback ke filesDir
@@ -11897,6 +11980,42 @@ static ui::Node buildKeypadResult(AppState& a) {
               " single=" + std::to_string(airForSingle ? 1 : 0) +
               " slime=" + std::to_string(slime.size()) +
               " air0=" + std::to_string(slime.empty() ? -1 : slime[0].count));
+    }
+
+    // M68: pemilih biome selaras referensi pick_biome_dialog — semua biome,
+    // cari, id asli, bukan putar singkatan keyboard.
+    {
+        AppState s = makeState(360, 780);
+        s.screen = S_FLAT;
+        s.flatBiome = 1;                      // plains
+        s.dialog.open = true;
+        s.biomeFilter.clear();
+        rebuildBiomePicker(s);
+        int countBtn = 0; for (auto& b : s.dialog.body) if (b.action == A_FLAT_BIOME_PICK) ++countBtn;
+        const bool fullList = countBtn == kFlatBiomeCount;
+        // id asli harus ada (bukan indeks)
+        const bool realId = kFlatBiomes[0].id == 48;   // t.a pertama Bamboo Jungle id 48
+        // cari menyaring
+        s.biomeFilter = "snowy plains";   // string unik
+        rebuildBiomePicker(s);
+        int countFiltered = 0; for (auto& b : s.dialog.body) if (b.action == A_FLAT_BIOME_PICK) ++countFiltered;
+        const bool filtered = countFiltered >= 1 && countFiltered < kFlatBiomeCount;
+        // reset, pilih satu -> id asli disimpan
+        s.biomeFilter.clear();
+        rebuildBiomePicker(s);
+        int pickIndex = -1;
+        for (int i = 0; i < (int)s.dialog.body.size(); ++i)
+            if (s.dialog.body[i].action == A_FLAT_BIOME_PICK &&
+                kFlatBiomes[s.dialog.body[i].index].id == 2) { pickIndex = i; break; }
+        if (pickIndex >= 0) {
+            s.ed.selected = s.dialog.body[pickIndex].index;
+            handleAction(s, A_FLAT_BIOME_PICK);
+        }
+        check(fullList && realId && filtered && pickIndex >= 0 && s.flatBiome == 2,
+              "M68 biome picker scrollable + search + real id",
+              "count=" + std::to_string(kFlatBiomeCount) +
+              " filtered=" + std::to_string(filtered ? 1 : 0) +
+              " biome=" + std::to_string(s.flatBiome));
     }
 
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
