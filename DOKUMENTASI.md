@@ -9992,6 +9992,22 @@ Perubahan:
 #### 18.7 FASE 7 — Checkpoint
 Commit lokal per fase: `b5eea7d` (F2), `3fbc085` (F3), `3d557c9` (F4), `32128b1` (F5). F6/F7 menghasilkan build final v1.7.15; tidak ada push/GitHub. Versi belum naik ke 1.8.0 menunggu konfirmasi user.
 
+### 32. Fase C — wiring penuh stylesheet + animasi (patch 1.7.33)
+
+Setelah Fase B, memulai Fase C sampai selesai.
+
+- `style::applyTree(page, g_style, a.nowMs)` di `renderFrame()`: rekursif `applyComponent` per `Kind`
+  (Button/Field/SearchField/Checkbox/TreeRow), `selected`, `disabled`, dan animasi **berdasarkan `n.id`**
+  (`findAnimation` + `sample`, `reducedMotion`). Animasi menerapkan **opacity + bg/fg** ke `ui::Node`.
+- **Spacing runtime**: `kPad`, `kRowH`, `kBarH`, `kTopInset` `constexpr`→`inline`, diisi dari
+  `style.json` `spacing`; `kBarH` recomputed `kTopInset + kBarInnerH`. `-1` = default.
+- FPS render loop tetap ~16/33 ms; `a.nowMs` memajukan animasi. `reducedMotion`.
+- `STYLE_SCHEMA.md` diperbarui.
+
+**Jujur — batas renderer**: `scale/translate/rotation` ada di `AnimatedStyle` tapi `drawNode` tidak
+transform node + hit-test pakai rect yang sama; memaksakannya = riset terpisah. Bukan CSS penuh.
+Host **64/64 + 104/104**; APK **v1.7.33 (code 54)**; emulator tanpa crash.
+
 ### 31. Fase B — Stylesheet `main.hpp` + `style.json` (patch 1.7.32)
 
 Setelah Fase A, memulai Fase B. `app/src/main.hpp` satu header khusus stylesheet + animasi. **Tidak ada

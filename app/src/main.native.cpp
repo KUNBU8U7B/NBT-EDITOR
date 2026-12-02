@@ -2518,9 +2518,9 @@ enum McShareStatus { MC_OK = 0, MC_NOT_INSTALLED = 1, MC_BAD_FILE = 2, MC_CANNOT
 
 // The app draws edge-to-edge; the status bar occupies the top ~24dp. These
 // layout constants are shared by the app bar and the map viewport geometry.
-constexpr int kTopInset = 24;
+inline int kTopInset = 24;
 constexpr int kBarInnerH = 52;
-constexpr int kBarH = kTopInset + kBarInnerH;   // 76 dp total
+inline int kBarH = kTopInset + kBarInnerH;   // 76 dp total (runtime style)
 
 // ---- Show Map gesture math --------------------------------------------------
 // Kept outside the platform input layer so the same code is exercised by host
@@ -3578,9 +3578,9 @@ namespace app {
 
 // kTopInset / kBarInnerH / kBarH live near AppState so the map gesture math
 // uses exactly the same viewport geometry as the app bar.
-constexpr int kRowH = 44;          // list row height (dp) — comfortable touch target
+inline int kRowH = 44;          // list row height (dp) — comfortable touch target (runtime style)
 constexpr int kActionW = 40;       // app bar action button
-constexpr int kPad = 16;           // standard horizontal padding
+inline int kPad = 16;           // standard horizontal padding (runtime style)
 [[maybe_unused]] constexpr int kTouchAxisNone = 0;
 [[maybe_unused]] constexpr int kTouchAxisHorizontal = 1;
 [[maybe_unused]] constexpr int kTouchAxisVertical = 2;
@@ -4818,6 +4818,12 @@ void loadStyleSheetOnce() {
     auto raw = app::readAssetBytes("style.json");
     if (!raw.empty())
         style::loadStyleJson(g_style, std::string(raw.begin(), raw.end()));
+    // Spacing stylesheet opsional; -1 = biarkan default. Layout dp + a.scale.
+    if (g_style.kPad >= 0) kPad = g_style.kPad;
+    if (g_style.kRowH >= 0) kRowH = g_style.kRowH;
+    if (g_style.kTopInset >= 0) kTopInset = g_style.kTopInset;
+    kBarH = kTopInset + kBarInnerH;                 // recompute app bar height
+    if (g_style.kBarH >= 0) kBarH = g_style.kBarH;  // atau explicit
 }
 
 inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
@@ -4838,6 +4844,8 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         a.biomeFilterBuilt = a.biomeFilter;
     }
     ui::Node page = buildScreen(a);
+    // Fase C: terapkan stylesheet ke seluruh pohon + animasi berdasarkan id.
+    style::applyTree(page, g_style, a.nowMs);
     // Rotasi/perubahan ukuran bisa membuat scrollY lama melewati viewport baru
     // sampai baris hilang. Clamp di sini, bukan hanya saat gesture.
     if (ui::Node* sc = ui::findScrollAt(page, a.w / 2, a.h / 2)) {

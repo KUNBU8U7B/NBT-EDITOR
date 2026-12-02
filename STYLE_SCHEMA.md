@@ -63,8 +63,9 @@ Tidak ada CSS animation runtime penuh; kita punya struktur + easing + sampling.
 - `style::ease(name, t)`, `style::sample(anim, nowMs, out, reducedMotion)`, `style::findAnimation`.
 - **states**: `pressed` / `selected` / `disabled`.
 - **reducedMotion**: `true` → `sample` tidak mengaktifkan animasi.
-- **Fase C**: hubungkan `applyAnimations(ui::Node&, nowMs)` ke `renderFrame` + `wakeRender`, throttle FPS,
-  tidak bakar CPU di Infinix.
+- **Fase C (sudah wired)**: `applyTree` di `renderFrame` + `applyComponent`, animation by `n.id`,
+  `reducedMotion`, **spacing** `kPad/kRowH/kBarH/kTopInset` runtime, FPS loop. Animasi = opacity+bg/fg;
+  `scale/translate/rotation` tersedia di `AnimatedStyle` tapi renderer belum transform node. Bukan CSS penuh.
 
 ## Loading
 `app::readAssetBytes("style.json")`; `style::loadStyleJson`; `style::loadFile`. Presedensi:

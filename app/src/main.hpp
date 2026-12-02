@@ -606,6 +606,42 @@ inline void applyComponent(ui::Node& n, const ComponentStyle& c) {
     }
 }
 
+inline const Animation* findAnimation(const StyleSheet& sheet, const std::string& name);   // forward
+
+// Walk tree: apply per-kind component styles + animations by node id.
+inline void applyTree(ui::Node& n, const StyleSheet& sheet, int64_t nowMs) {
+    const bool reduced = sheet.reducedMotion;
+    switch (n.kind) {
+        case ui::Kind::Button: applyComponent(n, sheet.button); break;
+        case ui::Kind::Field:  applyComponent(n, sheet.field); break;
+        case ui::Kind::SearchField: applyComponent(n, sheet.field); break;
+        case ui::Kind::Checkbox: applyComponent(n, sheet.buttonSecondary); break;
+        case ui::Kind::TreeRow: applyComponent(n, sheet.treeRow); break;
+        case ui::Kind::Panel:
+            if (!n.id.empty()) { /* screen/panel ids not styled globally */ }
+            break;
+        default: break;
+    }
+    // selected state on interactive nodes
+    if (n.selected) applyComponent(n, sheet.selected);
+    if (!n.enabled) applyComponent(n, sheet.disabled);
+
+    // animation bound by node id == animation name
+    if (!n.id.empty()) {
+        if (const Animation* anim = findAnimation(sheet, n.id)) {
+            AnimatedStyle st; sample(*anim, nowMs, st, reduced);
+            if (st.active) {
+                if (st.hasOpacity) n.fg = gfx::rgba(n.fg.r, n.fg.g, n.fg.b,
+                                                    (uint8_t)std::lround(st.opacity * 255));
+                if (st.hasBg) n.bg = toGfx(st.bg);
+                if (st.hasFg) n.fg = toGfx(st.fg);
+                // scale/translate/rotation need renderer support; exposed in st.
+            }
+        }
+    }
+    for (auto& k : n.kids) applyTree(k, sheet, nowMs);
+}
+
 inline const Animation* findAnimation(const StyleSheet& sheet, const std::string& name) {
     for (auto& a : sheet.animations) if (a.name == name) return &a;
     return nullptr;
