@@ -1,6 +1,6 @@
 # Panduan Penggunaan NBT Editor
 
-Versi aplikasi: **1.7.34**.
+Versi aplikasi: **1.7.35**.
 Nama paket: `com.nbteditor`. Semua data diproses **di perangkat saja**, tanpa akses jaringan.
 
 ---
@@ -10,7 +10,7 @@ Nama paket: `com.nbteditor`. Semua data diproses **di perangkat saja**, tanpa ak
 1. Pasang `out/NBTEditor.apk`, lalu buka **NBT Editor**.
 2. Layar utama menampilkan daftar **Minecraft Worlds** yang tersimpan di penyimpanan privat aplikasi
    (`Android/data/com.nbteditor/files/worlds`).
-3. Tombol **M** di kanan atas = menu utama / laci navigasi (aside).
+3. Tombol **M** di kanan atas = menu utama. Di **Show Map**, tombol **=** / gestur kiri = laci navigasi peta.
 4. Tombol **+** di kanan bawah = import `.mcworld` lewat pengelola file sistem (SAF).
 
 ---

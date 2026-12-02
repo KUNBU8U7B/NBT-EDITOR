@@ -1713,10 +1713,14 @@ inline std::string keyCharOf(const Node& n) {
 // A tap on the row label/icon must resolve to the row itself.
 inline bool hitTestInteractiveClipped(const Node& n, int x, int y,
                                       const Node*& out, Rect clip) {
-    if (!n.visible) return false;
+    if (!n.visible || !n.enabled) return false;
     if (!n.rect.contains(x, y) || !clip.contains(x, y)) return false;
     Rect childClip = clip;
     if (n.kind == Kind::Scroll) {
+        childClip = gfx::intersect(n.rect, clip);
+        if (childClip.empty()) return false;
+    } else if (n.kind == Kind::Breadcrumb) {
+        // Breadcrumb is drawn with pushClip; don't hit scrolled-off crumbs.
         childClip = gfx::intersect(n.rect, clip);
         if (childClip.empty()) return false;
     }
@@ -1733,8 +1737,8 @@ inline bool hitTestInteractiveClipped(const Node& n, int x, int y,
 
 inline bool hitTestInteractive(const Node& n, int x, int y, const Node*& out) {
     // The root clip is intentionally larger than any device surface.  Only a
-    // Scroll ancestor narrows it, so ordinary panels keep their existing
-    // absolute-coordinate semantics.
+    // Scroll or Breadcrumb ancestor narrows it; ordinary panels keep their
+    // existing absolute-coordinate semantics.
     Rect all{-1000000000, -1000000000, 2000000000, 2000000000};
     return hitTestInteractiveClipped(n, x, y, out, all);
 }
@@ -3615,11 +3619,15 @@ ui::Node appBar(const AppState& a, const std::string& title, bool backButton,
     bar.kind = ui::Kind::Panel;
     bar.rect = {0, 0, a.w, kBarH};
     bar.bg = th.primary;
+    const int barH = kBarH;
+    const int innerH = std::max(32, kBarH - kTopInset);
     int x = 6;
     if (backButton) {
         ui::Node b = ui::button({x, kTopInset + 6, kActionW, kActionW}, "<", th.primary, th.onPrimary,
                                 backAction, 20);
         b.enabled = true;
+        // keep back button inside the bar; do not let contentOffset push it off
+        b.rect.y = std::max(kTopInset, std::min(kTopInset + 6, barH - kActionW));
         bar.kids.push_back(b);
         x += kActionW + 4;
     } else {
@@ -3632,14 +3640,17 @@ ui::Node appBar(const AppState& a, const std::string& title, bool backButton,
     int actionSpace = (int)actions.size() * (kActionW + 4);
     int titleW = a.w - x - actionSpace - kPad;
     if (titleW < 40) titleW = 40;
-    bar.kids.push_back(ui::text({x, kTopInset + (kBarInnerH - gfx::kGlyphH) / 2 + contentOffset,
-                                 titleW, gfx::kGlyphH + 2},
+    int titleY = kTopInset + (innerH - gfx::kGlyphH) / 2 + contentOffset;
+    titleY = std::max(kTopInset, std::min(titleY, barH - gfx::kGlyphH - 2));
+    bar.kids.push_back(ui::text({x, titleY, titleW, gfx::kGlyphH + 2},
                                 gfx::ellipsizeForWidth(title, titleW - 2, 1), th.onPrimary));
     int ax = a.w - kPad;
+    int actionY = kTopInset + (innerH - kActionW) / 2;   // contentOffset no longer pushes buttons outside bar
+    if (actionY + kActionW > barH) actionY = barH - kActionW;
+    if (actionY < kTopInset) actionY = kTopInset;
     for (auto it = actions.rbegin(); it != actions.rend(); ++it) {
         ui::Node b = *it;
-        b.rect = {ax - kActionW, kTopInset + (kBarInnerH - kActionW) / 2 + contentOffset,
-                  kActionW, kActionW};
+        b.rect = {ax - kActionW, actionY, kActionW, kActionW};
         b.radius = kActionW / 2;
         b.enabled = true;
         bar.kids.push_back(b);
@@ -4123,10 +4134,7 @@ ui::Node buildTree(AppState& a) {
     ui::Node save = ui::button({a.w - 68, a.h - 132, 52, 52}, "S", th.secondary, th.onPrimary, A_TREE_SAVE, 26);
     root.push_back(fab);
     root.push_back(save);
-    if (a.ed.dirty) {
-        root.push_back(ui::text({kPad, a.h - 24, a.w - 2 * kPad, 16},
-            "unsaved changes", th.error));
-    }
+    // dirty state is shown in the info bar; don't draw over FABs.
     if (a.menuOpen) root.push_back(buildOverflowMenu(a));
 
     return ui::panel({0, 0, a.w, a.h}, root);
@@ -8467,9 +8475,9 @@ static void dispatchTouch(AppState& a) {
                 if (!a.touchInBreadcrumb && a.uiRoot) {
                     if (ui::Node* sc2 = ui::findScrollAt(*a.uiRoot, ex, ey)) {
                         // Modal aktif: hanya daftar opsi dialog yang boleh
-                        // digulir. List di balik scrim tidak boleh bergeser.
+                        // digulir. List di balik scrim/menu tidak boleh bergeser.
                         if (sc2->user != 1 &&
-                            (a.dialog.open || a.keypadOpen || a.progressOpen)) continue;
+                            (a.dialog.open || a.keypadOpen || a.progressOpen || a.menuOpen)) continue;
                         int scrollDelta = axisJustLocked ? (a.touchStartY - ey) : dy;
                         if (sc2->user == 1) {
                             // Daftar opsi dialog modal: gulir daftar, bukan layar.
