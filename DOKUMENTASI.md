@@ -10548,3 +10548,91 @@ Verifikasi dengan probe chunk (-7,-5): sebelum perbaikan `valid=0, palette=0`; s
 - **Ikon world:** `listWorlds()` mendeteksi `world_icon.jpeg/.jpg/.png`; dekoder **stb_image** (vendored, public domain) dipakai `gfx::loadImage()` + `Canvas::image()` center-crop. Baris world 48×48dp memakai gambar asli; fallback glyph "W" bila tidak ada (referensi memakai `question_mark.png`).
 - **Tes:** 75/75 host lulus (M11d aside saat Edit + grup navigasi + back; M11e deteksi ikon). APK v1.2.2 code 14, `libnbt.so` sha256 `bc1c5a33…ad5a`.
 - **Verifikasi emulator:** tap world → drawer grup + header memakai **world_icon.jpeg asli**; swipe → drawer muncul; swipe/tap lain → peta menampilkan **terrain asli dari LevelDB** (chunk berwarna, bukan placeholder); tap peta → dialog koordinat & chunk; world list menampilkan ikon asli H-S dan fallback "W" untuk world tanpa ikon.
+
+<!-- MASTER-SECTION: LEG-STATUS-LATEST | CATEGORY=Ringkasan kondisi proyek | STATUS=AKTUAL -->
+## PERKEMBANGAN TERKINI — snapshot disimpan sekarang (cari bug APK + perbaikan)
+
+> Dicatat setelah rebuild + test penuh. Status per hari ini. File ini bukan jaminan; ini catatan kerja jujur apa yang **sudah** diverifikasi dan apa yang **belum**.
+
+### 1. Identitas & kebijakan (tetap)
+
+- **Nama aplikasi:** NBT Editor; **package** `com.nbteditor`. Tidak memakai branding/reference app, tidak ada ads, tidak ada PairIP, tidak ada klaim referensi. Tidak menyalin kode Java reference; hanya **data** (tabel warna, ikon PNG, daftar biome, `libleveldb.so` arm64).
+- **Versi:** patch-only `1.7.N`, middle `7`. Saat snapshot ini **`1.7.36`, `versionCode=57`, `versionName=1.7.36`**. **Tidak naik `1.8.0`** tanpa konfirmasi eksplisit user. **No push**; commit lokal saja. `origin` = `https://github.com/KUNBU8U7B/NBT-EDITOR.git` (tidak di-push).
+- **Open with / VIEW intent:** sengaja tidak didukung; **SAF** untuk import.
+- **Open in Minecraft:** temp `getExternalFilesDir(null)/export.mcworld`, Uri `/export.mcworld`, `application/x-mcworld`, `ACTION_VIEW` + `setPackage`, **tidak hapus file**, **tidak** menulis permanen `.mcworld` di `/sdcard/Download`. `WorldFileProvider` `exported=false`, `grantUriPermissions=true`. `.mcworld` ZIP **raw deflate**, tanggal DOS valid, tidak ada file runtime LevelDB, `Generator=2` (flat), `FlatWorldLayers` bottom→top, `orderedFlatLayers` + `minecraft:air` “Prevent Slimes”, `t.a`/`t.c`. MCPE import pernah diverifikasi; patch UI terbaru belum re-verifikasi MCPE.
+
+### 2. Arsitektur & build (single source)
+
+- **`app/src/main.native.cpp`** (~12.5k baris): NBT parser/writer, renderer (`gfx::Canvas`, `drawNode`, `renderFrame`, `buildScreen`), `ui::Node`/`ui::Kind`, hit-test, scroll, modal, keypad/IME, app logic, **Show Map**, **Create Flat World**, **LevelDB** (`libleveldb.so` + JNI, `NBT_NO_LEVELDB` fallback), `app::*`, `app::Worker`, ZIP raw deflate (`app::createZip`/`unzip`/`extractZip`), `app::readFile`/`readAssetBytes`/`listWorlds`/`listBrowseDir`/`dirSize`/`looksEncrypted`, `app::shareMcWorldWithMinecraft`, `app::writeFileAtomic`, SAF `writePickedFile`, JNI (`onNativeTextChanged`, `drainNativeText`, `setExternalFilesDirNative`, `onBackPressedNative`, `g_appActivityClass`), `app::Worker::post`, `appWorker`, `g_events`, `g_eventMutex`, `g_stateMutex`, `g_mapCacheMutex`, `g_markersMutex`, `g_textMutex`, `g_pendingText`, diagnostics `diagLog` + `NBT_DEBUG_DUMP`, host self-test `-DNBT_SELFTEST`.
+- **`app/src/main.hpp`** (~734 baris): `style::` **CSS-lite data-only stylesheet**; `ComponentStyle`, `Animation`, `Keyframe`, `Transition`, `ThemeSet`, `StyleSheet`, JSON-lite parser, `parseComponent`, `applyComponent`, `applyTree`, `applyTheme`, `hasStyles`, `resolveThemeColor`, `findAnimation`, `sample`, `ease`, `loadStyleJson`, `loadFile`, `loadStyleSheetOnce`. `applyTree` di `renderFrame`. **CSS-lite bukan CSS penuh**; tidak ada eval/JS; `style.json` kosong → output identik.
+- **Aset:** `app/assets/style.json`, `style.example.json`, `STYLE_SCHEMA.md`, `nbtTypeIcons`, `entityIcons`, `navIcons`, `flat_blocks.inc`, `flat_biomes.inc`, `block_colors.inc`, `entity_icons.inc`, `stb_image.c`, `vendor/stb_image.h`, `app/libs/arm64-v8a/libleveldb.so`.
+- **Java:** `MainActivity`, `NativeTextInput`, `FilePickerActivity`, `WorldFileProvider`. **Manifest:** `singleTask`, `fullSensor`, `hardwareAccelerated=false`, `enableOnBackInvokedCallback=false`, storage perms + `MANAGE_EXTERNAL_STORAGE`, `queries com.mojang.minecraftpe`, `x-mcworld`, provider.
+- **Build:** `bash scripts/build_apk_host.sh` → `out/NBTEditor.apk`. Host **`== 64 passed, 0 failed ==` + `== 104 passed, 0 failed ==`**, `-Werror`, **ASan/UBSan**. `git diff --check` bersih. Output `out/NBTEditor.apk` ~11.9 MB.
+
+### 3. Fitur selesai (snapshot)
+
+- **XAPK exhaustive analysis** → `ANALISIS_KODE_XAPK.md`; referensi palette/icons/LevelDB/map/flat-world/handoff; `.ref_extract/` & `.xapk` read-only.
+- **Hierarchical Tree Editor**; semua tipe NBT; rename/add/delete; duplicate-name; **undo/redo** `kUndoBudget`; `kMaxNodes`; `kArrayPage`; `cachedTreeItems`/`treeRev`; `ed.openSet`/`treeCache`/`dbBacked`/`dbKey`; save file→SAF `writeBytes`, DB→`ldbPut`, atomic.
+- **NBT robustness**; bounds-checked; `strictHeader`/`skipHeader`; serializer menolak korup; Multiplayer NBT.
+- **IME device-only**; **long/multiline wrap**; tidak ada keyboard gambar; `g_pendingText`+`g_textMutex`; `drainNativeText`; `applyNativeText`; keypadTarget; `onNativeTextChanged` non-blocking; `NativeTextInput.detach`.
+- **Create Flat World parity**: `flatLayers`, `A_FLAT_*`, `flatDraft`, `flatThickness`, `kFlatBiomes`/`kFlatBiomeCount`, `flat_biomes.inc`, `flat_blocks.inc`, **biome picker** `pick_biome_dialog`, `A_FLAT_BIOME`, `A_FLAT_BIOME_PICK`, `A_BIOME_SEARCH`, `rebuildBiomePicker`, `a.ed.selected`, `a.flatBiome`, `a.biomeFilter`, `a.biomeFilterBuilt`, `openKeypad`, `A_DIALOG_NEG`, `closeDialog`, `t.a`/`t.c`, all biomes + original ids, scrollable + search. `.mcworld` raw-deflate valid DOS, `Generator=2`, `FlatWorldLayers` bottom→top, `orderedFlatLayers` + air, no LevelDB runtime.
+- **Show Map optimized**: only visible + surrounding; `kMapRing=1`; `kMaxPending=96`; `kMapChunkCacheMax=1024`; `g_mapChunks` no per-frame copy; `g_mapPending` no dup + bound; `g_mapSubs`; `g_mapProtectedKeys`; `g_mapChunkLastUsed`; `evictMapChunksLocked` LRU + protected; `touchMapChunkLocked`; `clearMapCaches`; `prefetchMapChunks` + `g_mapPrefetchScheduled` + `g_mapGeneration` re-check + stale re-check + `decodeChunkTop(...,nullptr)`; `g_mapMarkers`≤20000; `scanMapMarkers`; `g_markersMutex`; `loadMapMarkersAsync`; `g_markersLoaded`; `stackCnt` visible-only; `kRing`; `A_MAP_ENTITIES` `m.x*1048576`/`m.z*1048576`; `A_MAP_TAP`; `drawMapView`; `home.png`.
+- **Renderer**: `transformedRect`; `n.scale`,`n.translateX/Y`,`n.rotation`,`n.opacity`,`n.enabled`,`n.pad`,`n.margin`,`n.minTouch`,`n.pressed`,`n.transition`,`n.durationMs`,`n.visible`,`n.bold`,`n.centered`,`n.multiline`,`n.radius`,`n.borderW`,`bgToken/fgToken/borderToken`; `n.enabled` hit-test; `Kind::Scroll`/`Kind::Breadcrumb` clip + `pushClip` + offscreen-kid cull (`transformedRect` setelah perbaikan); `Kind::Progress` isfinite+clamp; `Kind::Dialog`/`Toast`; scrim; `Kind::MapView`; app bar `contentOffset` clamp, `kBarInnerH`,`kBarH`,`kTopInset`,`kActionW`,`kBarInnerH`, unsaved no overlap, no scroll behind menu; `translateNodeRecursive`; `hitTestInteractiveClipped`.
+- **Smooth biome scroll** (`4bb93cc`, `421970d`): `a.dialogListScroll` int target; `a.dialogListScrollF`; `a.dialogListScrollLastMs`; `advanceDialogScroll` ~45ms `1-exp(-dt/45)`, dt 0..100; `optY`; smoothed scrollbar; reset `openDialog`/`closeDialog`/`setScreen`; `dlgScroll.user==1`; modal scroll guard; `A_BLOCK`; `dialogListMax`; clamp; `a.scrollY`/`a.contentBottom`/`a.dialogListMax`/`a.nowMs`.
+- **Stylesheet Fase A/B/C**: `schemaVersion`, `ComponentStyle`, `Keyframe`, `Animation`, `Transition`, `ThemeSet`, `states`, `animations`, `reducedMotion`, `n.id`, `applyComponent`, `applyTree`, `applyTheme`, `resolveThemeColor`, `sample`, `ease`, spacing `kPad/kRowH/kBarH/kTopInset/kBarInnerH/kActionW/kGlyphH/kFab`, `radius`, `glyphH`, `scale`, `margin/padding/minTouch`, `n.opacity` (**clamp 0..1 + alpha dikalikan fg+bg+border setelah perbaikan**), `n.scale`/`n.translate` hit==drawn, `n.rotation` disimpan, per-kind `button`,`buttonSecondary`,`field`,`treeRow`,`card`,`dialog`,`fab`,`toast`,`tagIcon`,`mapLegend`,`scrim`,`selected`,`checked`,`disabled`,`pressed`, `hasStyles` no-op kosong, `style.example.json`.
+- **Easing**: `linear`,`ease`,`ease-in`,`ease-out`,`ease-in-out`,`cubic-bezier`,`steps`, `iterationCount`/`infinite`, `reverse`/`alternate`, `delayMs`, `durationMs`, `reducedMotion`, `style::sample`, `style::ease`.
+- **Anti-ANR**: render-thread FIFO; `app::Worker`; `appWorker`; `g_events`; bounded joins; `g_stateMutex`; `g_eventMutex`; `g_textMutex`; `g_mapCacheMutex`; `g_markersMutex`; `g_ldbMutex`; `g_pendingText`; `drainNativeText`; `onNativeTextChanged`; `g_appActivityClass` **`std::atomic<jclass>`**; IME `detach`; `g_renderState`; no ANR observed emulator + Infinix.
+- **PSS memory**: `dumpsys meminfo`; `TOTAL PSS` KB; `TOTAL RSS`; `TOTAL SWAP`/`TOTAL SWAP PSS`; shared share-weighted; memory not CPU; snapshot ~**PSS ~22–43 MB** (emu ~43.4 / Infinix ~22.1), `SWAP PSS` ~67/227 KB; **bukan bukti leak**.
+- **Browser perf**: `dirSize` cache `browseSizes`; `looksEncrypted` 8 byte; `loadAssetImage` cached; `readAssetBytes`; `readFile`; `listBrowseDir`; `listWorlds`; `dirSize` **benar untuk file** (bug diperbaiki).
+- **SAF/atomic**: `ACTION_OPEN_DOCUMENT`, persistable, `writePickedFile`, `app::writeFileAtomic`, `writeText`, `readFile`, `readAssetBytes`.
+- **`cari bug apa sekarang` sweep**: rebuild + **64+104**, emulator API37 + Infinix, logcat, screenshot OCR, `dumpsys meminfo`; `git status` bersih; `git diff --check` OK; no push.
+
+### 4. Bug sweep terbaru + perbaikan (commit `256feab`; sebelumnya `4bb93cc`)
+
+Parallel review renderer/stylesheet + map/biome/IO/JNI; **verified bugs**, perbaikan kecil-kecil; build + test ulang.
+
+**Memory safety (P1):**
+1. `skipNbtPayload` salah ukuran **TAG_Float(5)=4B** & **TAG_Double(6)=8B** (+1/+2) → misread palette/subchunk. Diperbaiki.
+2. `app::unzip` method-8 **deflate OOB read**: `csize` untrusted vs `b.size()`. `dataOff<=b.size() && csize<=b.size()-dataOff`.
+3. `unzip`/`extractZip` **`good()` diam-diam + tulis file kosong/partial**. Hanya push `extracted`; file kosong valid tetap; `fwrite/fclose` dicek.
+4. `extractZip` **zip-slip** lemah. `dest==root || root+'/'`, tolak `ec`, `weakly_canonical`, tolak `..`/absolut.
+5. `decodeSubchunk` **bits-per-entry** (0..127) **div-by-zero/`1u<<bits` UB**. Clamp `1..16`; `subchunkBlock` juga.
+
+**Concurrency (P1):**
+6. `loadMapMarkersAsync` cek `g_mapGeneration` di luar `g_markersMutex`, `g_markersLoaded` tak sync. `g_markersLoaded` dijaga mutex + re-check generation saat memegang lock.
+7. `g_appActivityClass` `jclass` lintas thread. **`std::atomic<jclass>`**; init sebelum render; `.load()/.store()`.
+
+**Silent data loss (P2):**
+8. `app::createZip` membuang file tak terbaca/>512MiB + mengabaikan `fwrite/fclose/fflush/ftell`. `Err::WriteFailed`; `fclose`; `fflush`; cek; `ftell>=0`; `LOCK`/`LOG`/`LOG.old` di-skip; tidak menghasilkan zip korup.
+9. `app::dirSize` **0 untuk file** → `listBrowseDir` 0. `is_regular_file`→`file_size`.
+
+**Renderer/stylesheet:**
+10. **opacity**: `uint8_t(lround(op*255))` tak di-clamp → `opacity 1.5` wrap; alpha lama ditimpa; bg/border tak di-dim. **Clamp 0..1**; **alphanya dikalikan** fg+bg+border. (`n.opacity` set; per-color alpha; full offscreen group opacity belum.)
+11. `findScrollAt` **mengabaikan `n.enabled`**. Ditambah.
+12. `Kind::Scroll` **offscreen-kid culling** `k.rect`→`transformedRect(k)`.
+13. `Kind::Progress` **NaN/inf**→`(int)`. `std::isfinite`.
+
+### 5. Known incompleteness / CSS-lite limits (dokumentasi, bukan regresi tersembunyi)
+
+- **CSS-lite bukan CSS penuh**: no HTML, cascade penuh, flexbox/grid, `@media`, `@font-face`, `calc`, `eval`, JS. `style.json` kosong identik.
+- `n.rotation` disimpan tak digambar; `transformedRect` axis-aligned scale+translate **tak rekursif ke anak**; `n.opacity` full scene/group offscreen tidak; gambar `Canvas::image` tak di-dim; `n.minTouch`/`n.pad`/`n.margin`/`n.transition`/`n.durationMs`/`n.size` sebagian; `n.scale` `>0.01`+clamp`>=1`, `0` tak menyembunyikan; `findBreadcrumbAt` `n.rect`; `hitTest` `n.rect`.
+- **Stylesheet**: appended dialog/modal/scrim sebagian; `sheet.dialog`/`toast`/`scrim`/`buttonSecondary`/`screen` sebagian; `c.borderW` tanpa `hasBorder`; `cubic-bezier x1/x2` tak di-clamp; `readInt` `(int)double` tak range; `gfx::Theme/Color` tanpa default; `sample` easing per-segment vs global.
+- **Map**: `g_mapSubs` dead; `clearMapCaches` bisa queue prefetch dobel; `scanMapMarkers` Pos type; `decodeChunkTop topY` tak di-clamp.
+- **JNI**: `NewStringUTF/NewByteArray` sebagian tak di-null-check + pending exception; `g_appActivityClass` tak `DeleteGlobalRef`; `GetStringUTFChars` Modified-UTF8.
+- **Biome**: “No biomes match” tak tercapai.
+- **Zip**: `unzip` partial `good()` pada central-dir `break`; EOCD komentar; `extractZip` TOCTOU; `nlen16` trunc; `readFile` 512MiB.
+- **Physical**: multi-touch pinch belum device-verified; **frame-time/scroll** belum diukur; physical Infinix latest dynamic-tested tapi bukan frame-time; **PSS bukan bukti leak**; MCPE re-verify latest pending.
+
+### 6. Riwayat perkembangan (patch-only `1.7.x`; no `1.8.0`; no push)
+
+- **1.7.23** stabilisasi · **1.7.24** rename+`flatLayers` · **1.7.25** handoff · **1.7.26** raw-deflate `.mcworld`+MCPE import · **1.7.27** layout · **1.7.28** dialog · **1.7.29** hidden bugs+Multiplayer NBT · **1.7.30** flat world+block list+Fase A · **1.7.31** `t.a`/`t.c`+biome picker · **1.7.32** Fase B `main.hpp`+`style.json` · **1.7.33** Fase C `applyTree`+spacing+animation+`STYLE_SCHEMA.md` · **1.7.34** Show Map+resource · **1.7.35** app bar+hit-test+no-scroll-behind-menu+`n.enabled` · **1.7.36** stylesheet expansion+`n.scale`/`n.translateX/Y`+`n.rotation`+smooth biome scroll+`421970d`+`4bb93cc`+bug sweep `256feab`. (`VERSION_CODE=57`.)
+
+### 7. Lingkungan & verifikasi snapshot
+
+- **Build:** `bash scripts/build_apk_host.sh`. **Tests:** `== 64 passed, 0 failed ==`, `== 104 passed, 0 failed ==`; ASan/UBSan `-Werror`; `git diff --check`. 
+- **Emulator:** API37 `emulator-5554`, `adb install -r`, `am start`, `force-stop`, `logcat`, `screencap`, OCR `tesseract`, `uiautomator dump`, `dumpsys meminfo/gfxinfo/cpuinfo`. 
+- **Physical:** Infinix X6528B `112353745D030415`, `adb -s … install -r`, start, `logcat`, `dumpsys meminfo`, no FATAL/ANR latest; **frame-time/multi-touch pending**. 
+- **Memori:** `TOTAL PSS` KB; `TOTAL RSS`; `TOTAL SWAP`; `TOTAL SWAP PSS`. **PSS = Proportional Set Size**; shared share-weighted; memory not CPU; not leak test. 
+- **Read-only:** `.ref_extract/`, `.xapk`, `MineTuner…xapk`, `apkbase`, `xapk_extract`, `.mcworld`, `H-S.mcworld`. 
+- **No `.mcworld` permanen di `/sdcard/Download`.** 
+- **Git:** working tree bersih; commit lokal `256feab`; sebelumnya `4bb93cc`; **no push.**
