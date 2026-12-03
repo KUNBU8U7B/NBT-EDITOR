@@ -2466,6 +2466,8 @@ struct AppState {
     // bertumpuk, tag options). Offset ini menggulirnya tanpa mengubah state.
     int dialogListScroll = 0;
     int dialogListMax = 0;
+    float dialogListScrollF = 0.0f;      // smoothed visual scroll; dialogListScroll is target
+    int64_t dialogListScrollLastMs = 0;
     // Kunci LevelDB "player_server_*" yang ditampilkan di dialog Multiplayer NBT.
     std::vector<std::string> playerKeys;
     bool keypadShift = false;
@@ -3185,13 +3187,16 @@ void openDialog(AppState& a, const std::string& title, const std::string& msg,
     a.dialog.pos = pos;   a.dialog.neg = neg;   a.dialog.neu = neu;
     a.dialog.posAction = posAct; a.dialog.negAction = negAct; a.dialog.neuAction = neuAct;
     a.dialogTargetIndex = -1;
-    a.dialogListScroll = 0; a.dialogListMax = 0;
+    a.dialogListScroll = 0; a.dialogListScrollF = 0.0f; a.dialogListMax = 0; a.dialogListScrollF = 0.0f; a.dialogListScrollLastMs = 0;
 }
 void closeDialog(AppState& a) {
     a.dialog = ui::Dialog{};
     a.dialogTargetIndex = -1;
     a.keypadOpen = false;
     a.keypadTarget.clear();
+    a.dialogListScroll = 0;
+    a.dialogListScrollF = 0.0f;
+    a.dialogListMax = 0;
     // Semua mode dialog ikut dibersihkan. Tanpa ini, menekan BACK pada
     // editor nilai meninggalkan valueOpen=true, sehingga dialog Rename
     // berikutnya menampilkan field nilai lama dan commit ke tag yang salah.
@@ -4960,6 +4965,19 @@ void loadStyleSheetOnce() {
     if (g_style.kBarH >= 0) kBarH = g_style.kBarH;  // atau explicit
 }
 
+void advanceDialogScroll(AppState& a) {
+    int64_t now = a.nowMs;
+    int64_t dt = a.dialogListScrollLastMs == 0 ? 16 : now - a.dialogListScrollLastMs;
+    if (dt < 0 || dt > 100) dt = 16;
+    a.dialogListScrollLastMs = now;
+    float target = (float)a.dialogListScroll;
+    float diff = target - a.dialogListScrollF;
+    if (std::abs(diff) < 0.01f) { a.dialogListScrollF = target; return; }
+    // Exponential smoothing, frame-rate independent. 45 ms ~ snappy but not stepped.
+    float k = 1.0f - std::exp(-(float)dt / 45.0f);
+    a.dialogListScrollF += diff * k;
+}
+
 inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     drainNativeText(a);   // terapkan teks IME yang diantri di thread utama
     loadStyleSheetOnce();
@@ -4969,6 +4987,7 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     g_caretOn.store((a.nowMs / 500) % 2 == 0, std::memory_order_relaxed);
     pruneTreeAnim(a);   // buang entri animasi lama (jika ada)
     advanceDrawerAnimation(a);
+    advanceDialogScroll(a);
     canvas.setScale(a.scale > 0 ? a.scale : 1);
     canvas.clear(a.theme.background);
     // Pemilih biome: bangun ulang hanya saat filter berubah (bukan tiap frame).
@@ -5092,7 +5111,7 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         dlgScroll.user = 1;   // penanda: daftar opsi dialog, bukan list layar
 
         canvas.pushClip({d.x, listTop, d.w, listViewH});
-        int optY = listTop - a.dialogListScroll;
+        int optY = (int)std::lround((double)listTop - (double)a.dialogListScrollF);
         for (const auto& source : a.dialog.body) {
             // Work on a copy: a.dialog.body persists across frames, while the
             // translation below is only valid in absolute screen coordinates.
@@ -5112,8 +5131,8 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         if (maxDlgScroll > 0) {
             // Scrollbar tipis di sisi kanan daftar.
             int sbH = std::max(16, listViewH * listViewH / std::max(1, optContentH));
-            int sbY = listTop + (listViewH - sbH) * a.dialogListScroll /
-                      std::max(1, maxDlgScroll);
+            int sbY = listTop + (int)std::lround((double)(listViewH - sbH) *
+                      ((double)a.dialogListScrollF / (double)std::max(1, maxDlgScroll)));
             canvas.fill({d.right() - 8, sbY, 3, sbH}, a.theme.primary);
         }
         cy = listBottom;
