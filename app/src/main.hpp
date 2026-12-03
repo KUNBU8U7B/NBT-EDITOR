@@ -630,9 +630,14 @@ inline void applyComponent(ui::Node& n, const ComponentStyle& c, const gfx::Them
     if (!c.transition.empty()) n.transition = c.transition;
     if (c.durationMs >= 0) n.durationMs = c.durationMs;
     if (c.opacity >= 0) {
-        n.opacity = c.opacity;   // renderer combines with fg/bg alpha
-        uint8_t a = (uint8_t)std::lround(c.opacity * 255);
-        n.fg = gfx::rgba(n.fg.r, n.fg.g, n.fg.b, a);
+        // Clamp 0..1 (was unclamped -> `uint8_t(lround(op*255))` could WRAP,
+        // e.g. opacity 1.5 -> alpha 127 = faded!). MULTIPLY alpha, don't
+        // overwrite, and dim fg + bg + border together, not just ink.
+        double op = c.opacity > 1.0 ? 1.0 : c.opacity;   // c.opacity already >= 0
+        n.opacity = op;
+        n.fg.a = (uint8_t)std::lround(n.fg.a * op);
+        n.bg.a = (uint8_t)std::lround(n.bg.a * op);
+        n.border.a = (uint8_t)std::lround(n.border.a * op);
     }
     // size is applied by kinds that support sizing when set; rect remains stable for hit-test.
 }

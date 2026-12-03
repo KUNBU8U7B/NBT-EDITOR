@@ -1765,7 +1765,7 @@ inline bool hitTestInteractive(const Node& n, int x, int y, const Node*& out) {
 
 // Scroll containers report which one owns the gesture (consumes it).
 inline Node* findScrollAt(const Node& n, int x, int y) {
-    if (!n.visible) return nullptr;
+    if (!n.visible || !n.enabled) return nullptr;
     if (!transformedRect(n).contains(x, y)) return nullptr;
     for (auto it = n.kids.rbegin(); it != n.kids.rend(); ++it)
         if (Node* hit = findScrollAt(*it, x, y)) return hit;
@@ -1953,20 +1953,34 @@ Result<std::vector<ZipEntry>> unzip(const std::string& path) {
         ZipEntry e;
         e.name = name;
         e.isDir = (!name.empty() && name.back() == '/');
-        if (method == 0) {
-            if (csize <= kMaxEntryBytes && dataOff + csize <= b.size())
+        // Do not silently emit an empty/partial file on malformed entries:
+        // skip anything we cannot fully extract (corrupt zip -> skip, not fake).
+        bool extracted = false;
+        if (e.isDir) {
+            extracted = true;
+        } else if (method == 0) {
+            if (csize <= kMaxEntryBytes && dataOff <= b.size() &&
+                csize <= b.size() - dataOff) {
                 e.data.assign(b.begin() + dataOff, b.begin() + dataOff + csize);
-        } else if (method == 8 && csize <= kMaxEntryBytes) {
+                extracted = true;
+            }
+        } else if (method == 8 && csize <= kMaxEntryBytes &&
+                   dataOff <= b.size() && csize <= b.size() - dataOff) {
+            // Bound the deflate input: `csize` is untrusted; `avail_in=csize`
+            // must not read past `b`. (dataOff already validated <= b.size().)
             e.data.resize(usize);
             z_stream zs{}; zs.next_in = (Bytef*)(b.data() + dataOff); zs.avail_in = csize;
             zs.next_out = e.data.data(); zs.avail_out = usize;
             if (inflateInit2(&zs, -15) == Z_OK) {
                 int zr = inflate(&zs, Z_FINISH);
-                if (zr != Z_STREAM_END) e.data.clear();
+                if (zr == Z_STREAM_END) extracted = true;
+                else e.data.clear();
                 inflateEnd(&zs);
             }
         }
-        out.push_back(std::move(e));
+        // A valid zero-length stored/deflated file legitimately has empty data;
+        // `extracted` tracks success, not non-emptiness.
+        if (e.isDir || extracted) out.push_back(std::move(e));
         p += 46 + nlen + elen + clen;
     }
     return Result<std::vector<ZipEntry>>::good(std::move(out));
@@ -1977,19 +1991,34 @@ Result<void> extractZip(const std::string& zipPath, const std::string& destDir) 
     if (!entries.ok()) return Result<void>::fail(entries.err, entries.detail);
     std::error_code ec;
     const fs::path root = fs::weakly_canonical(fs::path(destDir), ec);
+    if (ec || root.empty()) return Result<void>::fail(Err::IoError, "Cannot resolve dest dir");
+    const std::string rootStr = root.string();
     for (auto& e : entries.value) {
         if (e.isDir) continue;
         // Zip-slip: tolak nama absolut / ".." yang keluar dari folder world.
         if (e.name.empty() || e.name[0] == '/' || e.name[0] == '\\' ||
             e.name.find("..") != std::string::npos) continue;
-        fs::path dest = fs::weakly_canonical(fs::path(destDir) / e.name, ec);
-        if (ec || dest.string().compare(0, root.string().size(), root.string()) != 0)
-            continue;
-        if (!dest.parent_path().empty()) fs::create_directories(dest.parent_path(), ec);
+        std::error_code ec2;
+        fs::path dest = fs::weakly_canonical(fs::path(destDir) / e.name, ec2);
+        if (ec2) continue;
+        // Reject if dest is not root itself or strictly inside root.
+        // Require a separator after the root prefix so `<root>_x` siblings and
+        // symlinked subdirs that resolve outside are not accepted.
+        const std::string destStr = dest.string();
+        bool inside = (destStr == rootStr) ||
+            (destStr.size() > rootStr.size() &&
+             destStr.compare(0, rootStr.size(), rootStr) == 0 &&
+             (destStr[rootStr.size()] == '/' || destStr[rootStr.size()] == '\\'));
+        if (!inside) continue;
+        if (!dest.parent_path().empty()) fs::create_directories(dest.parent_path(), ec2);
         FILE* f = std::fopen(dest.string().c_str(), "wb");
         if (!f) return Result<void>::fail(Err::WriteFailed, "Cannot create " + dest.string());
-        if (!e.data.empty()) std::fwrite(e.data.data(), 1, e.data.size(), f);
-        std::fclose(f);
+        bool wrote = true;
+        if (!e.data.empty()) {
+            wrote = std::fwrite(e.data.data(), 1, e.data.size(), f) == e.data.size();
+        }
+        if (std::fclose(f) != 0) wrote = false;
+        if (!wrote) return Result<void>::fail(Err::WriteFailed, "Cannot write " + dest.string());
     }
     return Result<void>::good();
 }
@@ -2010,13 +2039,21 @@ Result<void> createZip(const std::string& dir, const std::string& zipPath) {
     struct Rec { uint32_t crc, csize, usize, lho; std::string name; };
     std::vector<Rec> recs;
     uint32_t crc_table_dummy = 0; (void)crc_table_dummy;
+    bool ok = true;   // any short write / read failure -> fail, not corrupt zip
+    auto wr = [&](const void* p, size_t n) -> bool {
+        return std::fwrite(p, 1, n, out) == n;
+    };
 
     for (auto& fp : files) {
         // File runtime LevelDB bukan bagian dari world: jangan dikirim ke MCPE.
         const std::string fn = fp.filename().string();
         if (fn == "LOCK" || fn == "LOG" || fn.compare(0, 7, "LOG.old") == 0) continue;
         auto data = readFile(fp.string());
-        if (!data.ok()) continue;
+        if (!data.ok()) {
+            // Do NOT silently drop a file: a missing entry corrupts the world.
+            std::fclose(out);
+            return Result<void>::fail(Err::WriteFailed, "Cannot read " + fp.string());
+        }
         std::string rel = fs::relative(fp, dir, ec).string();
         uint32_t crc = (uint32_t)crc32(0, data.value.data(), (uInt)data.value.size());
         // ZIP method 8 = RAW deflate. compress2() menghasilkan zlib stream
@@ -2036,7 +2073,9 @@ Result<void> createZip(const std::string& dir, const std::string& zipPath) {
         }
         uint16_t method = compressed ? 8 : 0;
         std::vector<uint8_t> stored = compressed ? deflated : data.value;
-        uint32_t lho = (uint32_t)ftell(out);
+        long lpos = ftell(out);
+        ok = ok && lpos >= 0;
+        uint32_t lho = (uint32_t)(lpos >= 0 ? lpos : 0);
         // local file header
         uint8_t lh[30];
         lh[0]=0x50; lh[1]=0x4b; lh[2]=0x03; lh[3]=0x04;
@@ -2051,12 +2090,13 @@ Result<void> createZip(const std::string& dir, const std::string& zipPath) {
         std::memcpy(lh + 22, &usize32, 4);
         uint16_t nlen16 = (uint16_t)rel.size(); std::memcpy(lh + 26, &nlen16, 2);
         lh[28] = lh[29] = 0;
-        std::fwrite(lh, 1, 30, out);
-        std::fwrite(rel.data(), 1, rel.size(), out);
-        if (!stored.empty()) std::fwrite(stored.data(), 1, stored.size(), out);
+        ok = ok && wr(lh, 30);
+        ok = ok && wr(rel.data(), rel.size());
+        if (!stored.empty()) ok = ok && wr(stored.data(), stored.size());
         recs.push_back({crc, csize32, usize32, lho, rel});
     }
-    uint32_t cdStart = (uint32_t)ftell(out);
+    long cdS = ftell(out); ok = ok && cdS >= 0;
+    uint32_t cdStart = (uint32_t)(cdS >= 0 ? cdS : 0);
     for (auto& r : recs) {
         uint8_t ch[46];
         ch[0]=0x50; ch[1]=0x4b; ch[2]=0x01; ch[3]=0x02;
@@ -2072,10 +2112,11 @@ Result<void> createZip(const std::string& dir, const std::string& zipPath) {
         ch[34]=ch[35]=0; ch[36]=0;
         ch[37]=0; ch[38]=0; ch[39]=0; ch[40]=0;
         std::memcpy(ch + 42, &r.lho, 4);
-        std::fwrite(ch, 1, 46, out);
-        std::fwrite(r.name.data(), 1, r.name.size(), out);
+        ok = ok && wr(ch, 46);
+        ok = ok && wr(r.name.data(), r.name.size());
     }
-    uint32_t cdEnd = (uint32_t)ftell(out);
+    long cdE = ftell(out); ok = ok && cdE >= 0;
+    uint32_t cdEnd = (uint32_t)(cdE >= 0 ? cdE : 0);
     uint8_t eocd[22];
     eocd[0]=0x50; eocd[1]=0x4b; eocd[2]=0x05; eocd[3]=0x06;
     eocd[4]=eocd[5]=0; eocd[6]=eocd[7]=0;
@@ -2084,8 +2125,10 @@ Result<void> createZip(const std::string& dir, const std::string& zipPath) {
     uint32_t cdSize = cdEnd - cdStart; std::memcpy(eocd + 12, &cdSize, 4);
     std::memcpy(eocd + 16, &cdStart, 4);
     eocd[20] = eocd[21] = 0;
-    std::fwrite(eocd, 1, 22, out);
-    std::fclose(out);
+    ok = ok && wr(eocd, 22);
+    std::fflush(out);
+    if (std::fclose(out) != 0) ok = false;
+    if (!ok) return Result<void>::fail(Err::WriteFailed, "Cannot write " + zipPath);
     return Result<void>::good();
 }
 
@@ -2157,6 +2200,13 @@ struct WorldInfo {
 uint64_t dirSize(const fs::path& p) {
     uint64_t total = 0;
     std::error_code ec;
+    // A regular file has no directory iterator entries; report its own size.
+    if (fs::is_regular_file(p, ec) && !ec) {
+        std::error_code e2;
+        auto sz = fs::file_size(p, e2);
+        return e2 ? 0 : (uint64_t)sz;
+    }
+    ec.clear();
     for (auto it = fs::recursive_directory_iterator(p, ec); it != fs::recursive_directory_iterator(); ) {
         if (it->is_regular_file(ec)) {
             std::error_code e2;
@@ -2824,8 +2874,10 @@ inline bool skipNbtTag(const uint8_t* p, size_t n, size_t& off) {
 inline bool skipNbtPayload(const uint8_t* p, size_t n, size_t& off, uint8_t type) {
     auto need = [&](size_t k) { return off + k <= n; };
     switch (type) {
-        case 1: case 5: return need(1) ? (off += 1, true) : false;
-        case 2: case 6: return need(2) ? (off += 2, true) : false;
+        case 1: return need(1) ? (off += 1, true) : false;    // Byte
+        case 5: return need(4) ? (off += 4, true) : false;    // Float
+        case 2: return need(2) ? (off += 2, true) : false;    // Short
+        case 6: return need(8) ? (off += 8, true) : false;    // Double
         case 3: return need(4) ? (off += 4, true) : false;   // Int
         case 4: return need(8) ? (off += 8, true) : false;   // Long
         case 8: {                                   // String
@@ -2898,6 +2950,9 @@ inline Subchunk decodeSubchunk(const std::vector<uint8_t>& raw) {
         int v = raw[off++];
         if (v & 1) return sc;
         int bits = v >> 1;
+        // Bedrock palette bits-per-entry is 0 or 1..16; reject corrupt values
+        // before `32 / bits` (div-by-zero / inf->(int) UB) and `1u << bits`.
+        if (bits < 0 || bits > 16) return sc;
         if (s != 0) {                               // only the first storage is used
             if (bits) {
                 // Reference computes 32 / bits with INTEGER division first.
@@ -2932,6 +2987,7 @@ inline Subchunk decodeSubchunk(const std::vector<uint8_t>& raw) {
 inline std::string subchunkBlock(const Subchunk& sc, int idx) {
     if (!sc.valid || sc.palette.empty()) return "minecraft:air";
     if (sc.bits == 0) return sc.palette[0];
+    if (sc.bits < 1 || sc.bits > 16) return "minecraft:air";   // corrupt: never div-by-zero
     int perWord = 32 / sc.bits;
     size_t word = (size_t)(idx / perWord) * 4;
     if (word + 4 > sc.data.size()) return "minecraft:air";
@@ -4450,15 +4506,19 @@ static std::vector<EntityMarker> scanMapMarkers() {
 }
 
 static void loadMapMarkersAsync() {
-    if (g_markersLoaded) return;
-    g_markersLoaded = true;                     // claim the job (avoid duplicates)
+    {
+        std::lock_guard<std::mutex> lk(g_markersMutex);
+        if (g_markersLoaded) return;
+        g_markersLoaded = true;                 // claim the job (avoid duplicates)
+    }
     const uint64_t generation = g_mapGeneration.load(std::memory_order_acquire);
     appWorker().post([generation]() {
         auto found = scanMapMarkers();
-        // World bisa sudah diganti saat scan selesai; jangan published marker
-        // world lama ke peta world baru.
-        if (generation != g_mapGeneration.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lk(g_markersMutex);
+        // World bisa sudah diganti saat scan selesai; jangan published marker
+        // world lama ke peta world baru. Re-check generation WHILE holding the
+        // mutex so clearMapCaches() can't interleave between check + publish.
+        if (generation != g_mapGeneration.load(std::memory_order_acquire)) return;
         g_markerCount.store((int)found.size(), std::memory_order_release);
         g_mapMarkers = std::move(found);
     });
@@ -4812,7 +4872,10 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
             // uses the full tree.
             c.pushClip(r);
             for (const auto& k : n.kids) {
-                if (k.rect.bottom() < r.y || k.rect.y > r.bottom()) continue;
+                // Cull on the TRANSFORMED rect (scale/translate), matching
+                // drawNode/hit-test, not the raw rect.
+                const Rect kr = transformedRect(k);
+                if (kr.bottom() < r.y || kr.y > r.bottom()) continue;
                 drawNode(c, th, k, depth + 1);
             }
             c.popClip();
@@ -4899,6 +4962,7 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
             c.roundRect(r, r.h / 2, th.onSurfaceMuted);
             float v = 0.f;
             if (!n.value.empty()) v = std::strtof(n.value.c_str(), nullptr);
+            if (!std::isfinite(v)) v = 0.f;   // reject NaN/inf before (int)(r.w*v)
             if (v < 0) v = 0;
             if (v > 1) v = 1;
             c.roundRect({r.x, r.y, (int)(r.w * v), r.h}, r.h / 2, n.bg);
@@ -7945,7 +8009,7 @@ void Java_com_nbteditor_FilePickerActivity_onFilePicked(
 
 // Cache app class pada thread utama; dipakai semua jembatan JNI (termasuk
 // write-back SAF) supaya tidak FindClass dari thread ter-attach.
-static jclass g_appActivityClass = nullptr;
+static std::atomic<jclass> g_appActivityClass{nullptr};
 
 // Write bytes back to the SAF document the user picked.
 bool writePickedFile(const std::string& uri, const std::vector<uint8_t>& bytes) {
@@ -7960,7 +8024,7 @@ bool writePickedFile(const std::string& uri, const std::vector<uint8_t>& bytes) 
     } else if (rc != JNI_OK) return false;
     bool ok = false;
     do {
-        jclass cls = g_appActivityClass;
+        jclass cls = g_appActivityClass.load();
         if (!cls) break;
         jmethodID m = env->GetStaticMethodID(cls, "writeBytes",
                               "(Ljava/lang/String;[B)Z");
@@ -7984,14 +8048,14 @@ bool writePickedFile(const std::string& uri, const std::vector<uint8_t>& bytes) 
 static void initAppActivityClass(ANativeActivity* act) {
     // ANativeActivity.clazz is the live NativeActivity *instance* (despite the
     // misleading name). GetObjectClass on it needs no class-loader lookup.
-    if (g_appActivityClass || !act || !act->vm || !act->clazz) return;
+    if (g_appActivityClass.load() || !act || !act->vm || !act->clazz) return;
     JNIEnv* env = nullptr;
     if (act->vm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK) return;
     // Some OEM ROMs (Infinix/Transsion) make FindClass from the native
     // callback throw NoClassDefFoundError, which then kills the VM on return.
     jclass local = env->GetObjectClass(act->clazz);
     if (local && !env->ExceptionCheck()) {
-        g_appActivityClass = (jclass)env->NewGlobalRef(local);
+        g_appActivityClass.store((jclass)env->NewGlobalRef(local));
         env->DeleteLocalRef(local);
     }
     if (env->ExceptionCheck()) env->ExceptionClear();
@@ -8013,7 +8077,7 @@ static int shareMcWorldWithMinecraft(const std::string& fileName) {
     do {
         // Called on the render thread, which already resolves app classes for
         // SAF write-back. Never call this from the bare worker thread.
-        jclass cls = g_appActivityClass;   // global ref created on main thread
+        jclass cls = g_appActivityClass.load();   // global ref created on main thread
         if (!cls) break;
         jmethodID m = env->GetStaticMethodID(cls, "openInMinecraft",
                                              "(Ljava/lang/String;)I");
@@ -8066,13 +8130,14 @@ void beginNativeTextInput(AppState& a) {
         attached = true;
     } else if (rc != JNI_OK) return;
     do {
-        if (!g_appActivityClass) break;
-        jmethodID m = env->GetStaticMethodID(g_appActivityClass, "beginTextInput",
+        jclass cls = g_appActivityClass.load();
+        if (!cls) break;
+        jmethodID m = env->GetStaticMethodID(cls, "beginTextInput",
                                              "(Ljava/lang/String;ZZ)V");
         if (env->ExceptionCheck()) { env->ExceptionClear(); m = nullptr; }
         if (!m) break;
         jstring js = env->NewStringUTF(initial.c_str());
-        env->CallStaticVoidMethod(g_appActivityClass, m, js,
+        env->CallStaticVoidMethod(cls, m, js,
                                   numeric ? JNI_TRUE : JNI_FALSE,
                                   multiline ? JNI_TRUE : JNI_FALSE);
         if (env->ExceptionCheck()) env->ExceptionClear();
@@ -8092,10 +8157,11 @@ void endNativeTextInput() {
         if (act->vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
         attached = true;
     } else if (rc != JNI_OK) return;
-    if (g_appActivityClass) {
-        jmethodID m = env->GetStaticMethodID(g_appActivityClass, "endTextInput", "()V");
+    jclass cls = g_appActivityClass.load();
+    if (cls) {
+        jmethodID m = env->GetStaticMethodID(cls, "endTextInput", "()V");
         if (env->ExceptionCheck()) { env->ExceptionClear(); m = nullptr; }
-        if (m) env->CallStaticVoidMethod(g_appActivityClass, m);
+        if (m) env->CallStaticVoidMethod(cls, m);
     }
     if (env->ExceptionCheck()) env->ExceptionClear();
     if (attached) act->vm->DetachCurrentThread();
