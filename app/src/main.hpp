@@ -695,7 +695,12 @@ inline void applyTree(ui::Node& n, const StyleSheet& sheet, int64_t nowMs, const
                 }
                 if (st.hasBg) n.bg = toGfx(st.bg);
                 if (st.hasFg) n.fg = toGfx(st.fg);
-                // scale/translate/rotation are sampled; renderer currently doesn't transform rect.
+                // Smooth renderer transforms. `n.rect` remains unchanged; hit-test
+                // uses a transformed hit rect in `hitTestInteractiveClipped`.
+                if (st.hasScale) n.scale = st.scale;
+                if (st.hasTx) n.translateX = st.tx;
+                if (st.hasTy) n.translateY = st.ty;
+                if (st.hasRotation) n.rotation = st.rotation; // stored; rect painting is axis-aligned today
             }
         }
     }

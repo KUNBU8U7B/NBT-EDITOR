@@ -1582,6 +1582,7 @@ struct Node {
     int radius = 0, pad = 0, margin = 0, borderW = 0;
     int minTouch = 0;
     double opacity = 1.0;
+    double scale = 1.0, translateX = 0.0, translateY = 0.0, rotation = 0.0;
     bool visible = true, enabled = true, selected = false, checked = false, expanded = false;
     bool pressed = false;
     std::string transition;
@@ -1712,6 +1713,19 @@ inline std::string keyCharOf(const Node& n) {
 
 // Hit test for INPUT: returns the deepest node that is actually interactive
 // (has an action, or carries a row index).
+inline Rect transformedRect(const Node& n) {
+    Rect r = n.rect;
+    r.x = (int)std::lround((double)r.x + n.translateX);
+    r.y = (int)std::lround((double)r.y + n.translateY);
+    if (std::abs(n.scale - 1.0) > 1e-9 && n.scale > 0.01) {
+        const int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+        const int nw = std::max(1, (int)std::lround((double)r.w * n.scale));
+        const int nh = std::max(1, (int)std::lround((double)r.h * n.scale));
+        r.x = cx - nw / 2; r.y = cy - nh / 2; r.w = nw; r.h = nh;
+    }
+    return r;
+}
+
 // Audit B2: list rows are panels whose children (icon tile, text) have
 // index = -1; the old hitTest returned those children, so `ed.selected` was
 // never set and every row action (open world, pick file, pick recent) failed.
@@ -1719,14 +1733,15 @@ inline std::string keyCharOf(const Node& n) {
 inline bool hitTestInteractiveClipped(const Node& n, int x, int y,
                                       const Node*& out, Rect clip) {
     if (!n.visible || !n.enabled) return false;
-    if (!n.rect.contains(x, y) || !clip.contains(x, y)) return false;
+    const Rect hit = transformedRect(n);
+    if (!hit.contains(x, y) || !clip.contains(x, y)) return false;
     Rect childClip = clip;
     if (n.kind == Kind::Scroll) {
-        childClip = gfx::intersect(n.rect, clip);
+        childClip = gfx::intersect(hit, clip);
         if (childClip.empty()) return false;
     } else if (n.kind == Kind::Breadcrumb) {
         // Breadcrumb is drawn with pushClip; don't hit scrolled-off crumbs.
-        childClip = gfx::intersect(n.rect, clip);
+        childClip = gfx::intersect(hit, clip);
         if (childClip.empty()) return false;
     }
     for (auto it = n.kids.rbegin(); it != n.kids.rend(); ++it) {
@@ -1751,7 +1766,7 @@ inline bool hitTestInteractive(const Node& n, int x, int y, const Node*& out) {
 // Scroll containers report which one owns the gesture (consumes it).
 inline Node* findScrollAt(const Node& n, int x, int y) {
     if (!n.visible) return nullptr;
-    if (!n.rect.contains(x, y)) return nullptr;
+    if (!transformedRect(n).contains(x, y)) return nullptr;
     for (auto it = n.kids.rbegin(); it != n.kids.rend(); ++it)
         if (Node* hit = findScrollAt(*it, x, y)) return hit;
     if (n.kind == Kind::Scroll) return const_cast<Node*>(&n);
@@ -4655,7 +4670,11 @@ inline void drawMapView(gfx::Canvas& c, AppState& a, Rect r) {
 
 inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, int depth) {
     if (!n.visible || n.rect.empty()) return;
-    Rect r = n.rect;
+    // Smooth stylesheet transforms. Keep `n.rect` stable; hit-testing applies
+    // the same transform to a hit rect. Axis-aligned scale + translate.
+    Rect r = transformedRect(n);
+    // `n.opacity` dims both ink and fill for kinds that paint those colors.
+    // Full scene opacity would require offscreen layers; per-color alpha is cheaper.
     switch (n.kind) {
         case ui::Kind::Panel:
             if (n.bg.a) c.roundRect(r, n.radius, n.bg);
