@@ -12322,6 +12322,43 @@ static ui::Node buildKeypadResult(AppState& a) {
               " sample=" + std::to_string(sampleOk ? 1 : 0));
     }
 
+    // M69c: CSS-lite naming aliases + @keyframes + keyframe selectors.
+    {
+        style::StyleSheet s2;
+        const std::string css = R"JSON({
+          "components": { "button": { "background-color": "#112233", "color": "#ffffff",
+                                      "border-width": 2, "border-radius": 7, "border-color": "#000000",
+                                      "padding": 9, "margin": 3, "opacity": 1.5, "font-weight": "bold",
+                                      "transition": "opacity", "transition-duration": 120 } },
+          "@keyframes": { "fade-in": { "animation-duration": 150, "animation-timing-function": "linear",
+                                       "animation-iteration-count": "infinite", "animation-direction": "alternate",
+                                       "keyframes": [ {"from":0,"opacity":0}, {"offset":"50%","opacity":0.5},
+                                                      {"to":1,"opacity":1,"translate-x":4,"background-color":"#ffffff"} ] } }
+        })JSON";
+        bool okc = style::loadStyleJson(s2, css);
+        bool aliasOk = okc && s2.button.hasBg && s2.button.bg.r==0x11 && s2.button.bg.g==0x22 && s2.button.bg.b==0x33 &&
+                       s2.button.hasFg && s2.button.fg.r==255 && s2.button.hasBorder && s2.button.borderW==2 &&
+                       s2.button.radius==7 && s2.button.padding==9 && s2.button.margin==3 &&
+                       s2.button.opacity>1.0 && s2.button.hasBold && s2.button.bold &&
+                       s2.button.transition=="opacity" && s2.button.durationMs==120;
+        bool kfOk = false;
+        if (okc && s2.animations.size()==1) {
+            const style::Animation& a = s2.animations[0];
+            bool name = a.name=="fade-in" && a.durationMs==150 && a.easing=="linear" &&
+                        a.iterationCount==-1 && a.alternate && !a.reverse && a.keyframes.size()==3;
+            bool sel = a.keyframes.size()==3 && a.keyframes[0].at==0 && a.keyframes[1].at==0.5 && a.keyframes[2].at==1;
+            bool kp = a.keyframes.size()==3 && a.keyframes[2].hasTx && a.keyframes[2].tx==4 && a.keyframes[2].hasBg;
+            kfOk = name && sel && kp;
+        }
+        // applied component clamps opacity 0..1 + multiplies alpha (no uint8 wrap)
+        ui::Node n; n.fg = gfx::rgba(255,255,255,255); n.bg = gfx::rgba(0,0,0,255); n.border = gfx::rgba(0,0,0,255);
+        style::applyComponent(n, s2.button);
+        bool clampOk = n.opacity==1.0 && n.fg.a==255 && n.bg.a==255;   // opacity 1.5 clamped to 1
+        check(aliasOk && kfOk && clampOk, "M69c CSS-lite aliases + @keyframes + clamp",
+              "alias=" + std::to_string(aliasOk?1:0) + " kf=" + std::to_string(kfOk?1:0) +
+              " clamp=" + std::to_string(clampOk?1:0));
+    }
+
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
     app::appWorker().stop();
     if (g_fail) std::exit(1);

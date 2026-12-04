@@ -3,9 +3,17 @@
 // Tidak ada HTML/CSS sungguhan. Ini adapter data->style di atas renderer
 // native kita (gfx::Canvas + ui::Node). Style file adalah DATA, tidak ada kode
 // yang dieksekusi (tidak ada eval). Defaults compiled; file kosong = app
-// identik seperti sebelumnya.
+// identik seperti sebelumnya. CSS-LITE, bukan CSS penuh: no cascade/selector
+// penuh, flexbox/grid, @media, @font-face, calc.
 //
 // Format utama: JSON-lite `style.json`. Lihat app/assets/style.json.
+// Sintaks properti **mirip CSS**: nama kanonis + alias CSS diterima
+// (mis. `background-color`->bg, `color`->fg, `border-width`->borderW,
+// `border-radius`->radius, `padding`, `margin`, `opacity`, `font-weight`,
+// `transition`, `transition-duration`->durationMs); `animations` atau
+// `@keyframes`; keyframe `at`/`offset`/`from`/`to`/`NN%`; properti keyframe
+// CSS (`background-color`,`color`,`translate-x/y`,`rotate`,...). Tetap JSON,
+// tidak ada kode.
 //
 //   #include "main.hpp"  (setelah gfx::Theme + ui::Node terdefinisi)
 //
@@ -30,6 +38,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <initializer_list>
 #include <fstream>
 #include <sstream>
 
@@ -323,6 +332,42 @@ inline bool readStr(const Json& j, const char* key, std::string& out) {
     return false;
 }
 
+// ---- CSS-syntax naming (CSS-lite): canonical key first, then CSS aliases ----
+inline bool parseColor(const Json& j, Color& out);   // defined below
+// Stylesheet stays JSON data; we only accept extra CSS-style property names.
+inline const Json* findKey(const Json& j, std::initializer_list<const char*> keys) {
+    for (const char* k : keys) if (auto* v = j.find(k)) return v;
+    return nullptr;
+}
+inline bool readIntKeys(const Json& j, std::initializer_list<const char*> keys, int& out) {
+    if (auto* v = findKey(j, keys)) if (v->type == Json::Num) { out = (int)v->num; return true; }
+    return false;
+}
+inline bool readDoubleKeys(const Json& j, std::initializer_list<const char*> keys, double& out) {
+    if (auto* v = findKey(j, keys)) if (v->type == Json::Num) { out = v->num; return true; }
+    return false;
+}
+inline bool readStrKeys(const Json& j, std::initializer_list<const char*> keys, std::string& out) {
+    if (auto* v = findKey(j, keys)) if (v->type == Json::Str) { out = v->str; return true; }
+    return false;
+}
+inline bool readColorKeys(const Json& j, std::initializer_list<const char*> keys, Color& out) {
+    if (auto* v = findKey(j, keys)) return parseColor(*v, out);
+    return false;
+}
+// `bold`, `font-weight`, or CSS weights. number>=600 / 'bold'/'bolder' -> true.
+inline bool readBoldKeys(const Json& j, std::initializer_list<const char*> keys, bool& out, bool& present) {
+    const Json* v = findKey(j, keys); present = (v != nullptr);
+    if (!v) return false;
+    if (v->type == Json::Bool) { out = v->boolean; return true; }
+    if (v->type == Json::Num)  { out = v->num >= 600; return true; }
+    if (v->type == Json::Str) {
+        if (v->str == "bold" || v->str == "bolder") { out = true; return true; }
+        if (v->str == "normal" || v->str == "lighter") { out = false; return true; }
+    }
+    return false;
+}
+
 // Color parse: "#RRGGBB"/"#RRGGBBAA"/"[r,g,b(,a)]". Token names left to caller.
 inline bool parseColor(const Json& j, Color& out) {
     if (j.type == Json::Str) return parseHexColor(j.str, out);
@@ -350,22 +395,30 @@ inline void parseComponent(const Json& j, ComponentStyle& c) {
     Color tmp;
     // bg/fg/border bisa token string atau warna mentah. Token diselesaikan di
     // apply time; di sini simpan raw bila bisa, else tandai token.
-    if (auto* v = j.find("bg"))      { if (parseColor(*v, tmp)) { c.bg = tmp; c.hasBg = true; }
-                                       else if (v->type == Json::Str) { c.bgToken = v->str; c.hasBg = true; } }
-    if (auto* v = j.find("fg"))      { if (parseColor(*v, tmp)) { c.fg = tmp; c.hasFg = true; }
-                                       else if (v->type == Json::Str) { c.fgToken = v->str; c.hasFg = true; } }
-    if (auto* v = j.find("border"))  { if (parseColor(*v, tmp)) { c.border = tmp; c.hasBorder = true; }
-                                       else if (v->type == Json::Str) { c.borderToken = v->str; c.hasBorder = true; } }
-    readInt(j, "radius", c.radius);
-    readInt(j, "padding", c.padding);
-    readInt(j, "margin", c.margin);
-    readInt(j, "borderW", c.borderW);
-    readInt(j, "minTouch", c.minTouch);
-    readInt(j, "size", c.size);
-    readInt(j, "durationMs", c.durationMs);
-    readDouble(j, "opacity", c.opacity);
-    readStr(j, "transition", c.transition);
-    readBool(j, "bold", c.bold); c.hasBold = j.find("bold") != nullptr;
+    // CSS-lite aliases accepted alongside canonical names (no cascade/eval).
+    //   background|background-color -> bg ; color -> fg ; border-color -> border
+    if (auto* v = findKey(j, {"bg", "background", "background-color"})) {
+        if (parseColor(*v, tmp)) { c.bg = tmp; c.hasBg = true; }
+        else if (v->type == Json::Str) { c.bgToken = v->str; c.hasBg = true; }
+    }
+    if (auto* v = findKey(j, {"fg", "color", "foreground"})) {
+        if (parseColor(*v, tmp)) { c.fg = tmp; c.hasFg = true; }
+        else if (v->type == Json::Str) { c.fgToken = v->str; c.hasFg = true; }
+    }
+    if (auto* v = findKey(j, {"border", "border-color"})) {
+        if (parseColor(*v, tmp)) { c.border = tmp; c.hasBorder = true; }
+        else if (v->type == Json::Str) { c.borderToken = v->str; c.hasBorder = true; }
+    }
+    readIntKeys(j, {"radius", "border-radius"}, c.radius);
+    readIntKeys(j, {"padding", "pad"}, c.padding);
+    readIntKeys(j, {"margin"}, c.margin);
+    readIntKeys(j, {"borderW", "border-width"}, c.borderW);
+    readIntKeys(j, {"minTouch", "min-touch"}, c.minTouch);
+    readIntKeys(j, {"size", "width"}, c.size);
+    readIntKeys(j, {"durationMs", "transition-duration", "duration"}, c.durationMs);
+    readDoubleKeys(j, {"opacity"}, c.opacity);
+    readStrKeys(j, {"transition"}, c.transition);
+    { bool b=false,present=false; readBoldKeys(j, {"bold","font-weight"}, b, present); if (present) { c.bold=b; c.hasBold=true; } }
 }
 
 // ---- load ------------------------------------------------------------------
@@ -430,30 +483,57 @@ inline bool loadJson(StyleSheet& sheet, const std::string& text) {
     readBool(root, "reducedMotion", sheet.reducedMotion);
 
     // animations (Fase C ready): name -> keyframes. Tidak dieksekusi kode.
-    if (auto* an = root.find("animations")) if (an->type == Json::Obj) {
+    // CSS-lite: accept `animations` or `@keyframes`; CSS prop names inside.
+    if (auto* an = findKey(root, {"animations", "@keyframes"})) if (an->type == Json::Obj) {
         for (auto& kv : an->obj) {
             Animation a; a.name = kv.first;
             const Json& j = kv.second;
-            readInt(j, "durationMs", a.durationMs);
-            readInt(j, "delayMs", a.delayMs);
-            readInt(j, "iterationCount", a.iterationCount);
-            readStr(j, "easing", a.easing);
+            readIntKeys(j, {"durationMs", "animation-duration", "duration"}, a.durationMs);
+            readIntKeys(j, {"delayMs", "animation-delay", "delay"}, a.delayMs);
+            readIntKeys(j, {"iterationCount", "animation-iteration-count"}, a.iterationCount);
+            readStrKeys(j, {"easing", "animation-timing-function", "timing-function"}, a.easing);
             readBool(j, "reverse", a.reverse);
             readBool(j, "alternate", a.alternate);
+            // CSS animation-direction
+            if (auto* dir = findKey(j, {"direction", "animation-direction"})) if (dir->type == Json::Str) {
+                if (dir->str == "reverse" || dir->str == "alternate-reverse") a.reverse = true;
+                if (dir->str == "alternate" || dir->str == "alternate-reverse") a.alternate = true;
+            }
             // "infinite" -> -1
-            if (auto* ic = j.find("iterationCount")) if (ic->type == Json::Str && ic->str == "infinite") a.iterationCount = -1;
+            if (auto* ic = findKey(j, {"iterationCount", "animation-iteration-count"}))
+                if (ic->type == Json::Str && ic->str == "infinite") a.iterationCount = -1;
             if (auto* kf = j.find("keyframes")) if (kf->type == Json::Arr) {
                 for (auto& k : kf->arr) {
                     Keyframe key;
-                    readDouble(k, "at", key.at);
+                    // CSS `at`, or keyframe selector `from`/`to`/"NN%", or `offset`.
+                    key.at = 0;
+                    // CSS-like keyframe selector: `at`, `offset`, or a string
+                    // `from` / `to` / "NN%". `from`=0, `to`=1, clamped 0..1.
+                    if (k.find("from")) key.at = 0;
+                    else if (k.find("to")) key.at = 1;
+                    else if (auto* atv = findKey(k, {"at", "offset"})) {
+                        if (atv->type == Json::Num) key.at = atv->num;
+                        else if (atv->type == Json::Str) {
+                            if (atv->str == "from") key.at = 0;
+                            else if (atv->str == "to") key.at = 1;
+                            else if (!atv->str.empty() && atv->str.back() == '%')
+                                key.at = std::atof(atv->str.c_str()) / 100.0;
+                        }
+                    }
                     key.at = std::max(0.0, std::min(1.0, key.at));
-                    readDouble(k, "opacity", key.opacity); key.hasOpacity = k.find("opacity") != nullptr;
-                    readDouble(k, "scale", key.scale); key.hasScale = k.find("scale") != nullptr;
-                    readDouble(k, "translateX", key.tx); key.hasTx = k.find("translateX") != nullptr;
-                    readDouble(k, "translateY", key.ty); key.hasTy = k.find("translateY") != nullptr;
-                    readDouble(k, "rotation", key.rotation); key.hasRotation = k.find("rotation") != nullptr;
-                    Color c; if (readColorField(k, "bg", c)) { key.bg = c; key.hasBg = true; }
-                    if (readColorField(k, "fg", c)) { key.fg = c; key.hasFg = true; }
+                    const bool hasOpacity = findKey(k, {"opacity"}) != nullptr;
+                    const bool hasScale = findKey(k, {"scale"}) != nullptr;
+                    const bool hasTx = findKey(k, {"translateX", "translate-x", "x"}) != nullptr;
+                    const bool hasTy = findKey(k, {"translateY", "translate-y", "y"}) != nullptr;
+                    const bool hasRot = findKey(k, {"rotation", "rotate"}) != nullptr;
+                    readDoubleKeys(k, {"opacity"}, key.opacity); key.hasOpacity = hasOpacity;
+                    readDoubleKeys(k, {"scale"}, key.scale); key.hasScale = hasScale;
+                    readDoubleKeys(k, {"translateX", "translate-x", "x"}, key.tx); key.hasTx = hasTx;
+                    readDoubleKeys(k, {"translateY", "translate-y", "y"}, key.ty); key.hasTy = hasTy;
+                    readDoubleKeys(k, {"rotation", "rotate"}, key.rotation); key.hasRotation = hasRot;
+                    Color c;
+                    if (readColorKeys(k, {"bg", "background", "background-color"}, c)) { key.bg = c; key.hasBg = true; }
+                    if (readColorKeys(k, {"fg", "color", "foreground"}, c)) { key.fg = c; key.hasFg = true; }
                     a.keyframes.push_back(key);
                 }
                 std::sort(a.keyframes.begin(), a.keyframes.end(),
