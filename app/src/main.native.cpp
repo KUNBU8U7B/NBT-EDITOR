@@ -4267,7 +4267,7 @@ ui::Node buildTree(AppState& a) {
 ui::Node buildFlat(AppState& a) {
     gfx::Theme th = a.theme;
     std::vector<ui::Node> root;
-    root.push_back(appBar(a, "Create flat world", true, {
+    root.push_back(appBar(a, "Create Flat World", true, {
         ui::button({0, 0, 32, 32}, "OK", th.primary, th.onPrimary, A_FLAT_CREATE, 16),
     }));
 
@@ -6196,7 +6196,7 @@ void openDeleteConfirmation(AppState& a, const TreeEntry& entry) {
     const nbt::Node& n = a.ed.doc.arena[entry.nodeIndex];
     std::string label = n.name.empty() ? "<unnamed>" : n.name;
     a.deleteEntry = entry;
-    openDialog(a, "Remove tag", "Remove \"" + label + "\"?",
+    openDialog(a, "Remove \"" + label + "\"", "Are you sure you want to remove this tag?",
                "REMOVE", A_TREE_DELETE, "CANCEL", A_DIALOG_NEG);
 }
 
@@ -7136,10 +7136,10 @@ inline void handleAction(AppState& a, int act) {
             }
             if (a.addListMode == 2)
                 openDialog(a, "Add element", "Append a value to this array.",
-                           "ADD", A_TREE_ADD_DONE, "CANCEL", A_DIALOG_NEG);
+                           "CREATE", A_TREE_ADD_DONE, "CANCEL", A_DIALOG_NEG);
             else
-                openDialog(a, "Add tag", "Pick a type (and name for compounds).",
-                           "ADD", A_TREE_ADD_DONE, "CANCEL", A_DIALOG_NEG);
+                openDialog(a, "Create NBT Tag", "Create a new tag inside the current compound or list.",
+                           "CREATE", A_TREE_ADD_DONE, "CANCEL", A_DIALOG_NEG);
             break;
         case A_TREE_DELETE: {
             if (a.ed.selected < 0 || !a.ed.filter.empty()) break;
@@ -7257,7 +7257,7 @@ inline void handleAction(AppState& a, int act) {
         case A_FLAT_BIOME: {
             // Referensi membuka pick_biome_dialog (scrollable + cari + semua
             // biome + id asli), bukan memutar singkatan keyboard.
-            openDialog(a, "Pick a biome", "Search biomes...",
+            openDialog(a, "", "Search biomes...",
                        "", 0, "CANCEL", A_DIALOG_NEG);
             a.biomeFilter.clear();
             rebuildBiomePicker(a);
