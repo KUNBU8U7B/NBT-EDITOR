@@ -316,7 +316,13 @@ struct StyleSheet : Sheet {
 
 // ---- parsing helpers -------------------------------------------------------
 inline bool readInt(const Json& j, const char* key, int& out) {
-    if (auto* v = j.find(key)) if (v->type == Json::Num) { out = (int)v->num; return true; }
+    if (auto* v = j.find(key)) if (v->type == Json::Num) {
+        double d = v->num;
+        if (!std::isfinite(d)) return false;
+        if (d > 2147483000.0) { d = 2147483000.0; }
+        if (d < -2147483000.0) { d = -2147483000.0; }
+        out = (int)d; return true;
+    }
     return false;
 }
 inline bool readDouble(const Json& j, const char* key, double& out) {
@@ -340,7 +346,13 @@ inline const Json* findKey(const Json& j, std::initializer_list<const char*> key
     return nullptr;
 }
 inline bool readIntKeys(const Json& j, std::initializer_list<const char*> keys, int& out) {
-    if (auto* v = findKey(j, keys)) if (v->type == Json::Num) { out = (int)v->num; return true; }
+    if (auto* v = findKey(j, keys)) if (v->type == Json::Num) {
+        double d = v->num;
+        if (!std::isfinite(d)) return false;
+        if (d > 2147483000.0) { d = 2147483000.0; }
+        if (d < -2147483000.0) { d = -2147483000.0; }
+        out = (int)d; return true;
+    }
     return false;
 }
 inline bool readDoubleKeys(const Json& j, std::initializer_list<const char*> keys, double& out) {
@@ -774,7 +786,7 @@ inline void applyTree(ui::Node& n, const StyleSheet& sheet, int64_t nowMs, const
             AnimatedStyle st; sample(*anim, nowMs, st, reduced);
             if (st.active) {
                 if (st.hasOpacity) {
-                    n.opacity = st.opacity;
+                    n.opacity = std::max(0.0, std::min(1.0, st.opacity));
                     n.fg = gfx::rgba(n.fg.r, n.fg.g, n.fg.b,
                                      (uint8_t)std::lround(st.opacity * 255));
                 }

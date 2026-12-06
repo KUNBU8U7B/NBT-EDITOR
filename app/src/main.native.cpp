@@ -1367,12 +1367,14 @@ struct Canvas {
     }
     void circle(int cx, int cy, int radius, Color c) {
         cx *= uiScale; cy *= uiScale; radius *= uiScale;
-        int r2 = radius * radius;
+        if (radius < 0) { radius = -radius; }
+        if (radius > 100000) { radius = 100000; }
+        int64_t r2 = (int64_t)radius * radius;
         for (int y = cy - radius; y <= cy + radius; ++y)
             for (int x = cx - radius; x <= cx + radius; ++x) {
                 if (x < 0 || y < 0 || x >= w || y >= h) continue;
                 if (!clip().contains(x, y)) continue;
-                int d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                int64_t d2 = (int64_t)(x - cx) * (x - cx) + (int64_t)(y - cy) * (y - cy);
                 if (d2 > r2 + radius) continue;
                 float cov = 1.0f - std::max(0.0f, std::sqrt((float)d2) - (radius - 0.5f));
                 if (cov <= 0) continue;
@@ -1713,14 +1715,21 @@ inline std::string keyCharOf(const Node& n) {
 
 // Hit test for INPUT: returns the deepest node that is actually interactive
 // (has an action, or carries a row index).
+inline int clampInt(long v) { return (int)std::max((long)-2000000000, std::min((long)2000000000, v)); }
+
 inline Rect transformedRect(const Node& n) {
     Rect r = n.rect;
-    r.x = (int)std::lround((double)r.x + n.translateX);
-    r.y = (int)std::lround((double)r.y + n.translateY);
-    if (std::abs(n.scale - 1.0) > 1e-9 && n.scale > 0.01) {
+    // clamp unclamped stylesheet animation values; `(int)lround(+inf/huge)` = UB
+    const double tx = std::max(-1.0e6, std::min(1.0e6, n.translateX));
+    const double ty = std::max(-1.0e6, std::min(1.0e6, n.translateY));
+    const double sc = std::isfinite(n.scale) ? n.scale : 1.0;
+    r.x = clampInt(std::lround((double)r.x + tx));
+    r.y = clampInt(std::lround((double)r.y + ty));
+    if (std::abs(sc - 1.0) > 1e-9 && sc > 0.01) {
         const int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
-        const int nw = std::max(1, (int)std::lround((double)r.w * n.scale));
-        const int nh = std::max(1, (int)std::lround((double)r.h * n.scale));
+        const double scaled = std::max(0.01, std::min(64.0, sc));
+        const int nw = std::max(1, (int)std::lround((double)r.w * scaled));
+        const int nh = std::max(1, (int)std::lround((double)r.h * scaled));
         r.x = cx - nw / 2; r.y = cy - nh / 2; r.w = nw; r.h = nh;
     }
     // CSS-lite `n.margin`: inset drawn + hit rect by margin (no layout reflow;
@@ -2649,8 +2658,13 @@ inline float mapBlocksPerPx(const AppState& a) { return 16.0f * a.mapScale; }
 // 1 px move at any zoom level is no longer discarded by integer division.
 inline void panMap(AppState& a, float dxPx, float dyUpPx) {
     const float bpd = mapBlocksPerPx(a);
+    const double kMapCenterMax = 1.0e7;   // clamp; `(int)floor(center)` later must not overflow
     a.mapCenterX -= (double)dxPx / bpd;
     a.mapCenterZ += (double)dyUpPx / bpd;
+    if (!std::isfinite(a.mapCenterX)) a.mapCenterX = 0;
+    if (!std::isfinite(a.mapCenterZ)) a.mapCenterZ = 0;
+    a.mapCenterX = std::max(-kMapCenterMax, std::min(kMapCenterMax, a.mapCenterX));
+    a.mapCenterZ = std::max(-kMapCenterMax, std::min(kMapCenterMax, a.mapCenterZ));
 }
 
 // The map viewport always starts below the app bar: {0, kBarH, a.w, a.h-kBarH}.
@@ -3045,6 +3059,8 @@ inline std::vector<BlockColor> decodeChunkTop(int cx, int cz,
         int idx = z * 16 + x;
         int h = hm[idx*2] | (hm[idx*2+1] << 8);
         int topY = -64 + h;
+            if (topY < -64) { topY = -64; }
+            if (topY > 319) { topY = 319; }   // clamp corrupt heightmap
         std::string name = "minecraft:air";
         for (int wy = topY; wy >= -64; --wy) {
             int sy = wy >> 4;                        // floor division (arithmetic shift)
@@ -4414,7 +4430,6 @@ static std::atomic<bool> g_caretOn{true};
 static std::unordered_map<uint64_t, std::vector<BlockColor>> g_mapChunks;
 // Subchunk cache is owned exclusively by the prefetch worker; the render
 // thread never touches it.  All hand-off goes through g_mapCacheMutex.
-static std::unordered_map<uint64_t, Subchunk> g_mapSubs;
 static std::mutex g_mapCacheMutex;
 static std::unordered_map<uint64_t, std::pair<int,int>> g_mapPending;
 static std::atomic<bool> g_mapPrefetchScheduled{false};
@@ -4515,7 +4530,8 @@ static std::vector<EntityMarker> scanMapMarkers() {
             bool hasPos = false;
             for (const auto& n : doc.arena) {
                 if (n.type == nbt::Type::String && n.name == "identifier") identifier = n.s;
-                if (n.type == nbt::Type::List && n.name == "Pos" && n.kids.size() >= 3) {
+                if (n.type == nbt::Type::List && n.name == "Pos" && n.kids.size() >= 3 &&
+                    n.kids[0] < doc.arena.size() && n.kids[2] < doc.arena.size()) {
                     ex = (float)doc.arena[n.kids[0]].d;
                     ez = (float)doc.arena[n.kids[2]].d;
                     hasPos = true;
@@ -4557,7 +4573,6 @@ static void loadMapMarkersAsync() {
 // worker publishes them.
 static void clearMapCaches() {
     std::lock_guard<std::mutex> lk(g_mapCacheMutex);
-    // g_mapSubs is worker-owned: never clear it from the render thread.
     // The worker clears its own cache when the generation changes.
     g_mapChunks.clear(); g_mapPending.clear();
     g_mapChunkLastUsed.clear(); g_mapProtectedKeys.clear();
@@ -4570,7 +4585,6 @@ static void prefetchMapChunks() {
     static uint64_t seenGeneration = 0;   // worker thread only
     const uint64_t gen = g_mapGeneration.load(std::memory_order_acquire);
     if (gen != seenGeneration) {
-        g_mapSubs.clear();                // world changed: drop stale subchunks
         seenGeneration = gen;
     }
     const int budget = 6;                 // bounded: keep the worker responsive
@@ -4589,7 +4603,6 @@ static void prefetchMapChunks() {
             // A world change may have happened while LevelDB was decoding.
             // Never publish stale chunks after clearMapCaches().
             if (g_mapGeneration.load(std::memory_order_acquire) != gen) {
-                g_mapSubs.clear();
                 break;
             }
             g_mapChunks[key] = std::move(colors);
@@ -5149,7 +5162,7 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         int contentW = dw - 2 * pad;
 
         std::vector<std::string> mlines = wrapText(canvas, a.dialog.message, contentW);
-        int msgH = gfx::wrappedTextHeight(a.dialog.message, contentW, 1);
+        int msgH = (int)mlines.size() * (gfx::kGlyphH + 3);   // reuse mlines; don't wrap twice
         // A dialog taller than the viewport scrolls its message; never clip
         // the last wrapped line silently.
         if (msgH > 0) msgH += 2;
