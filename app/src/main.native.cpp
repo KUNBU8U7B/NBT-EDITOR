@@ -4254,7 +4254,7 @@ ui::Node buildTree(AppState& a) {
 
     // FAB stack: Save below Add (same order as the reference app)
     ui::Node fab = ui::button({a.w - 68, a.h - 72, 52, 52}, "+", th.primary, th.onPrimary, A_TREE_ADD, 26);
-    ui::Node save = ui::button({a.w - 68, a.h - 132, 52, 52}, "S", th.secondary, th.onPrimary, A_TREE_SAVE, 26);
+    ui::Node save = ui::button({a.w - 68, a.h - 132, 52, 52}, "S", th.primary, th.onPrimary, A_TREE_SAVE, 26);   // reference FAB `colorPrimary`
     root.push_back(fab);
     root.push_back(save);
     // dirty state is shown in the info bar; don't draw over FABs.
