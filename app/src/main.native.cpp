@@ -1723,6 +1723,28 @@ inline Rect transformedRect(const Node& n) {
         const int nh = std::max(1, (int)std::lround((double)r.h * n.scale));
         r.x = cx - nw / 2; r.y = cy - nh / 2; r.w = nw; r.h = nh;
     }
+    // CSS-lite `n.margin`: inset drawn + hit rect by margin (no layout reflow;
+    // there is no flexbox). Clamp so the rect never inverts.
+    if (n.margin > 0) {
+        int m = n.margin;
+        int mx = std::min(m, r.w / 2), my = std::min(m, r.h / 2);
+        r.x += mx; r.y += my; r.w -= 2 * mx; r.h -= 2 * my;
+        if (r.w < 1) r.w = 1;
+        if (r.h < 1) r.h = 1;
+    }
+    return r;
+}
+
+// Hit rect: transformed rect, but at least `n.minTouch` square (touch slop),
+// centered on the node. Larger than drawn only for hit-testing, not painting.
+inline Rect hitRectOf(const Node& n) {
+    Rect r = transformedRect(n);
+    int mt = n.minTouch;
+    if (mt > 0 && (r.w < mt || r.h < mt)) {
+        const int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+        const int nw = std::max(r.w, mt), nh = std::max(r.h, mt);
+        r.x = cx - nw / 2; r.y = cy - nh / 2; r.w = nw; r.h = nh;
+    }
     return r;
 }
 
@@ -1733,15 +1755,16 @@ inline Rect transformedRect(const Node& n) {
 inline bool hitTestInteractiveClipped(const Node& n, int x, int y,
                                       const Node*& out, Rect clip) {
     if (!n.visible || !n.enabled) return false;
-    const Rect hit = transformedRect(n);
+    const Rect r = transformedRect(n);
+    const Rect hit = hitRectOf(n);   // `n.minTouch` touch slop
     if (!hit.contains(x, y) || !clip.contains(x, y)) return false;
     Rect childClip = clip;
     if (n.kind == Kind::Scroll) {
-        childClip = gfx::intersect(hit, clip);
+        childClip = gfx::intersect(r, clip);
         if (childClip.empty()) return false;
     } else if (n.kind == Kind::Breadcrumb) {
         // Breadcrumb is drawn with pushClip; don't hit scrolled-off crumbs.
-        childClip = gfx::intersect(hit, clip);
+        childClip = gfx::intersect(r, clip);
         if (childClip.empty()) return false;
     }
     for (auto it = n.kids.rbegin(); it != n.kids.rend(); ++it) {
@@ -2272,7 +2295,8 @@ struct Worker {
                 std::function<void()> run = std::move(jobs.front());
                 jobs.pop_front();
                 lk.unlock();
-                if (run) run();
+                // A throwing job must not kill the worker thread.
+                if (run) { try { run(); } catch (...) {} }
                 lk.lock();
                 busy = false;
                 done = jobs.empty();
@@ -2292,7 +2316,9 @@ struct Worker {
     void stop() {
         { std::lock_guard<std::mutex> lk(m); running = false; }
         cv.notify_all();
-        if (th.joinable()) th.join();
+        // never self-join; clear `running` first so worker can exit
+        if (th.joinable() && th.get_id() != std::this_thread::get_id()) th.join();
+        else if (th.joinable()) th.detach();
     }
 };
 
@@ -4748,18 +4774,28 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
         case ui::Kind::Divider:
             c.fill(r, n.bg);
             break;
-        case ui::Kind::Text:
+        case ui::Kind::Text: {
+            // CSS-lite `n.pad`: inset text inside clip; `n.centered` = center
+            // both horizontally and vertically (was horizontal-only).
+            const int pad = n.pad > 0 ? n.pad : 0;
+            Rect tr = { r.x + pad, r.y + pad,
+                        std::max(1, r.w - 2 * pad), std::max(1, r.h - 2 * pad) };
             c.pushClip(r);
             if (n.multiline) {
-                c.textWrapped(r, n.text, n.fg, (int)n.user, n.bold, n.centered);
+                c.textWrapped(tr, n.text, n.fg, (int)n.user, n.bold, n.centered);
             } else {
+                const int scale = (int)n.user > 0 ? (int)n.user : 1;
+                const int lineH = gfx::kGlyphH * scale;
                 const int textX = n.centered
-                    ? r.x + (r.w - c.textWidth(n.text, (int)n.user)) / 2
-                    : r.x;
-                c.text(textX, r.y + 1, n.text, n.fg, (int)n.user, n.bold);
+                    ? tr.x + (tr.w - c.textWidth(n.text, (int)n.user)) / 2
+                    : tr.x;
+                const int textY = n.centered
+                    ? tr.y + (tr.h - lineH) / 2
+                    : tr.y + 1;
+                c.text(textX, textY, n.text, n.fg, (int)n.user, n.bold);
             }
             c.popClip();
-            break;
+            break; }
         case ui::Kind::Button: {
             if (!n.enabled) { c.roundRect(r, n.radius, gfx::rgba(n.bg.r, n.bg.g, n.bg.b, 90)); }
             else c.roundRect(r, n.radius, n.bg);
@@ -5066,7 +5102,7 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     // Rotasi/perubahan ukuran bisa membuat scrollY lama melewati viewport baru
     // sampai baris hilang. Clamp di sini, bukan hanya saat gesture.
     if (ui::Node* sc = ui::findScrollAt(page, a.w / 2, a.h / 2)) {
-        const int maxScroll = std::max(0, a.contentBottom - sc->rect.bottom());
+        const int maxScroll = std::max(0, a.contentBottom - transformedRect(*sc).bottom());
         a.scrollY = std::max(0, std::min(maxScroll, a.scrollY));
     }
 
@@ -7760,6 +7796,10 @@ static void onDestroy(ANativeActivity*) {
     // is bounded because no ALooper_pollOnce(-1) and no worker join remain.
     joinRenderBounded();
     diagLog("shutdown: render thread joined/detached");
+    // Stop the process worker AFTER render joined so no job runs against a
+    // torn-down render state; no appWorker job outlives activity destruction.
+    appWorker().stop();
+    diagLog("shutdown: worker stopped");
     g_plat.activity.store(nullptr);
     diagLog("shutdown: activity destroyed");
 }
@@ -8778,7 +8818,11 @@ static void androidMain() {
         // Yield the CPU after an expensive frame so the compositor / SystemUI
         // (and other processes on a slow device) are never starved.
         int64_t frameMs = nowMs() - a.nowMs;
-        std::this_thread::sleep_for(std::chrono::milliseconds(frameMs > 24 ? 33 : 16));
+        int64_t budget = frameMs > 24 ? 33 : 16;
+        int64_t remaining = budget - frameMs;
+        // sleep only the remaining time; frame period = max(budget, render time),
+        // not budget + render time (smoother animation + less added latency).
+        if (remaining > 0) std::this_thread::sleep_for(std::chrono::milliseconds(remaining));
     }
 
     {
