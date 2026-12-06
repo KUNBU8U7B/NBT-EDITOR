@@ -7796,10 +7796,6 @@ static void onDestroy(ANativeActivity*) {
     // is bounded because no ALooper_pollOnce(-1) and no worker join remain.
     joinRenderBounded();
     diagLog("shutdown: render thread joined/detached");
-    // Stop the process worker AFTER render joined so no job runs against a
-    // torn-down render state; no appWorker job outlives activity destruction.
-    appWorker().stop();
-    diagLog("shutdown: worker stopped");
     g_plat.activity.store(nullptr);
     diagLog("shutdown: activity destroyed");
 }
@@ -8820,9 +8816,12 @@ static void androidMain() {
         int64_t frameMs = nowMs() - a.nowMs;
         int64_t budget = frameMs > 24 ? 33 : 16;
         int64_t remaining = budget - frameMs;
-        // sleep only the remaining time; frame period = max(budget, render time),
-        // not budget + render time (smoother animation + less added latency).
-        if (remaining > 0) std::this_thread::sleep_for(std::chrono::milliseconds(remaining));
+        // sleep only the remaining time BUT always sleep at least `minSleep`
+        // so a slow/over-budget frame can't busy-spin the render thread and
+        // starve input (was a possible ANR source). Never blocks main thread.
+        int64_t minSleep = 1;
+        int64_t sleepMs = remaining > minSleep ? remaining : minSleep;
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleepMs));
     }
 
     {
