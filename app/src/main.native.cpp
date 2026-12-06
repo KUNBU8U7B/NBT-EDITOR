@@ -5510,6 +5510,13 @@ void goHome(AppState& a) {
     listWorlds(a);
 }
 
+void closeEditorToMap(AppState& a) {
+    // Reference `.xapk` `Close NBT Editor` -> finish editor -> **Show Map**
+    // (DrawerActivity default `e`), world still open; further BACK -> Close World.
+    a.drawerOpen = false; a.menuOpen = false; a.ed.showSearch = false;
+    setScreen(a, S_MAP);
+}
+
 void back(AppState& a) {
     // Modals close first, exactly like DrawerActivity's OnBackPressedCallback.
     if (a.drawerOpen) { a.drawerOpen = false; return; }
@@ -5527,6 +5534,9 @@ void back(AppState& a) {
                    "YES", A_HOME_CONFIRM, "NO", A_DIALOG_NEG);
         return;
     }
+    // Reference `.xapk`: exiting a nested edit/tag/part first returns to
+    // **Show Map** with world open; a further BACK closes the world.
+    if (a.screen == S_TREE) { closeEditorToMap(a); return; }
     goHome(a);
 }
 
@@ -7027,8 +7037,10 @@ inline void handleAction(AppState& a, int act) {
             back(a);
             break;
         case A_HOME:
-        case A_HOME_CONFIRM:
             goHome(a);
+            break;
+        case A_HOME_CONFIRM:
+            closeEditorToMap(a);   // reference `.xapk` Close NBT Editor -> Show Map
             break;
         case A_TREE_MORE: {
             // Muat 2000 elemen array berikutnya tanpa mengubah scroll.
@@ -10950,8 +10962,10 @@ static ui::Node buildKeypadResult(AppState& a) {
         bool opened = wr.ok() && openDocument(s, p, false, e);
         bool browserRemembered = opened && s.screen == S_TREE &&
                                 !s.screenStack.empty() && s.screenStack.back() == S_BROWSER;
-        handleAction(s, A_TREE_UP);       // tree root: leave editor -> home directly
-        bool returnedHome = s.screen == S_HOME && s.screenStack.empty();
+        handleAction(s, A_TREE_UP);       // tree root: leave editor -> Show Map (world open), then Close World
+        bool returnedHome = s.screen == S_MAP;   // `.xapk`: Close NBT Editor -> Show Map first
+        handleAction(s, A_BACK);           // Show Map BACK -> Close World -> home
+        bool closedWorld = s.screen == S_HOME;
 
         AppState h = makeState(360, 780);
         h.screen = S_TREE;
@@ -10981,10 +10995,11 @@ static ui::Node buildKeypadResult(AppState& a) {
 
         std::error_code ec;
         fs::remove(p, ec);
-        check(browserRemembered && returnedHome && helpBack && contextActions,
+        check(browserRemembered && returnedHome && closedWorld && helpBack && contextActions,
               "M35 navigation back returns home in one step",
               "open=" + std::to_string(opened ? 1 : 0) +
               " home=" + std::to_string(returnedHome ? 1 : 0) +
+              " closedWorld=" + std::to_string(closedWorld ? 1 : 0) +
               " help=" + std::to_string(helpBack ? 1 : 0) +
               " actions=" + std::to_string(contextActions ? 1 : 0));
     }
