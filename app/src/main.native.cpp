@@ -3795,10 +3795,18 @@ ui::Node buildOverflowMenu(AppState& a) {
     const int w = std::min(320, a.w * 4 / 5);
     const int top = kBarH;
     ui::Node panel = ui::panel({0, top, w, a.h - top}, {});
-    ui::Node head = ui::panel({0, top, w, 116}, {
-        ui::iconTile({16, top + 26, 56, 56}, th.onPrimary, "N"),
-        ui::text({88, top + 30, w - 100, 22}, a.appName, th.onPrimary, 1, true),
-        ui::text({88, top + 60, w - 100, 18},
+    // Header symmetry: 56px icon + title/subtitle block centered in 116px
+    // header; left/right insets 16; title x = icon.x + icon.w + 16.
+    const int headerH = 116;
+    const int iconSize = 56;
+    const int iconY = top + (headerH - iconSize) / 2;
+    const int textBlockH = gfx::kGlyphH * 2 + 4;
+    const int titleY = top + (headerH - textBlockH) / 2;
+    const int subtitleY = titleY + gfx::kGlyphH + 4;
+    ui::Node head = ui::panel({0, top, w, headerH}, {
+        ui::iconTile({16, iconY, iconSize, iconSize}, th.onPrimary, "N"),
+        ui::text({88, titleY, w - 100, gfx::kGlyphH + 2}, a.appName, th.onPrimary, 1, true),
+        ui::text({88, subtitleY, w - 100, gfx::kGlyphH + 2},
                  a.ed.path.empty() ? "no file open" : baseName(a.ed.path), th.onPrimary, 1),
     });
     head.bg = th.primary;
@@ -4816,16 +4824,36 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
             c.pushClip(r);
             // Pemilih tipe memakai PNG nbt_* yang sama dengan tree. Tombol
             // lain tidak meng-set imagePath, jadi tampilannya tidak berubah.
+            // CSS-lite `n.pad`: inset content inside button; keep centered.
+            int pad = n.pad > 0 ? n.pad : 0;
+            Rect inner = { r.x + pad, r.y + pad,
+                           std::max(1, r.w - 2 * pad), std::max(1, r.h - 2 * pad) };
             int iconOffset = 0;
-            if (!n.imagePath.empty() &&
-                drawAssetIcon(c, n.imagePath,
-                              {r.x + 5, r.y + (r.h - 24) / 2, 18, 24})) {
+            bool hasIcon = false;
+            Rect iconRect{};
+            if (!n.imagePath.empty()) {
+                // Reserve icon+gap, then center **icon + label** together in `inner`
+                // (was icon-left + label-centered-in-remaining, visibly off-center).
                 iconOffset = 26;
+                int fullLabelW = c.textWidth(n.text, 1);
+                int maxLabelW = std::max(1, inner.w - iconOffset);
+                int labelW = std::min(fullLabelW, maxLabelW);
+                std::string labelText = labelW < fullLabelW
+                    ? gfx::ellipsizeForWidth(n.text, labelW) : n.text;
+                int groupW = iconOffset + labelW;
+                int groupX = inner.x + std::max(0, (inner.w - groupW) / 2);
+                iconRect = {groupX + 4, inner.y + (inner.h - 24) / 2, 18, 24};
+                hasIcon = drawAssetIcon(c, n.imagePath, iconRect);
+                if (hasIcon) {
+                    Rect textRect = {groupX + iconOffset, inner.y, labelW, inner.h};
+                    int lineY = inner.y + (inner.h - gfx::kGlyphH) / 2;
+                    c.text(textRect.x, lineY + 1, labelText, n.fg, 1, n.bold);
+                    c.popClip();
+                    break;
+                }
             }
-            Rect textRect = r;
-            textRect.x += iconOffset;
-            textRect.w -= iconOffset;
-            c.textCentered(textRect, n.text, n.fg, 1, n.bold);
+            // No icon: center label in padded inner rect.
+            c.textCentered(inner, n.text, n.fg, 1, n.bold);
             c.popClip();
             break; }
         case ui::Kind::IconTile: {
@@ -5254,14 +5282,22 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         if (hasButtons) {
             int bty = d.bottom() - pad - 32;
             int btx = d.right() - pad;
+            int numButtons = (!a.dialog.pos.empty() ? 1 : 0) + (!a.dialog.neg.empty() ? 1 : 0) +
+                             (!a.dialog.neu.empty() ? 1 : 0);
+            int allowedPerBtn = numButtons > 0
+                ? std::max(1, (d.w - 2 * pad - (numButtons - 1) * 8) / numButtons) : 1;
             auto placeButton = [&](const std::string& label, int act, bool outline) {
                 if (label.empty()) return;
-                int bw = std::max(64, canvas.textWidth(label) + 22);
+                int naturalW = std::max(64, canvas.textWidth(label) + 22);
+                int bw = std::min(naturalW, allowedPerBtn);   // keep symmetric row inside dialog
+                bw = std::max(1, bw);
                 btx -= bw + 8;
                 ui::Node b;
                 b.kind = ui::Kind::Button;
                 b.rect = {btx, bty, bw, 32};
-                b.text = label;
+                // If buttons must share a narrow row, truncate label, don't spill outside.
+                b.text = bw + 22 < canvas.textWidth(label) + 22
+                    ? gfx::ellipsizeForWidth(label, std::max(1, bw - 22)) : label;
                 b.bg = outline ? a.theme.surface : a.theme.primary;
                 b.fg = outline ? a.theme.onSurface : a.theme.onPrimary;
                 b.border = outline ? a.theme.outline : a.theme.primary;
@@ -5272,9 +5308,12 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
                 drawNode(canvas, a.theme, b, 1);
                 mutRef.uiRoot->kids.push_back(b);
             };
-            placeButton(a.dialog.neu, A_DIALOG_NEU, true);
-            placeButton(a.dialog.neg, A_DIALOG_NEG, true);
+            // `placeButton` walks `btx` right->left; call in reverse so
+            // left->right output is **neutral, negative, positive**. Was
+            // accidentally emitting POS,NEG,NEU, contradicting this layout.
             placeButton(a.dialog.pos, A_DIALOG_POS, false);
+            placeButton(a.dialog.neg, A_DIALOG_NEG, true);
+            placeButton(a.dialog.neu, A_DIALOG_NEU, true);
         }
         canvas.popClip();
     }
