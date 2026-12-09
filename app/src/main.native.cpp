@@ -5291,10 +5291,11 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
                 int naturalW = std::max(64, canvas.textWidth(label) + 22);
                 int bw = std::min(naturalW, allowedPerBtn);   // keep symmetric row inside dialog
                 bw = std::max(1, bw);
-                btx -= bw + 8;
+                btx -= bw;                  // place button; `+8` gap separately
                 ui::Node b;
                 b.kind = ui::Kind::Button;
                 b.rect = {btx, bty, bw, 32};
+                btx -= 8;
                 // If buttons must share a narrow row, truncate label, don't spill outside.
                 b.text = bw + 22 < canvas.textWidth(label) + 22
                     ? gfx::ellipsizeForWidth(label, std::max(1, bw - 22)) : label;
