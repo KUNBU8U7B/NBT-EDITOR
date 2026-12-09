@@ -7726,14 +7726,16 @@ static int looperInputCallback(int /*fd*/, int /*events*/, void*) {
             // Key events share the queue but use KeyEvent accessors.  Let the
             // IME pre-dispatch first; if it consumed the event, abandon it.
             if (AInputQueue_preDispatchEvent(q, ev) != 0) {
-                // Jangan buang motion event yang sudah terkumpul dalam batch
-                // hanya karena satu key event dikonsumsi IME.
+                // Android `preDispatchEvent` already finished/returned a
+                // consumed event; calling `AInputQueue_finishEvent` here would
+                // recycle the same pooled event TWICE (scudo invalid-chunk +
+                // `~PooledInputEventFactory` SIGABRT on Android). Flush any
+                // earlier motion batch, then return WITHOUT `finishEvent`.
                 if (!batch.empty()) {
                     std::lock_guard<std::mutex> lk(g_eventMutex);
                     g_events.insert(g_events.end(), batch.begin(), batch.end());
                     batch.clear();
                 }
-                AInputQueue_finishEvent(q, ev, 1);
                 return 1;
             }
             int keyCode = AKeyEvent_getKeyCode(ev);
