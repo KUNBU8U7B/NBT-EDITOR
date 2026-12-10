@@ -3213,12 +3213,8 @@ bool saveDocument(AppState& a, const std::string& path, std::string& err,
                   bool explicitTarget) {
     // Save As dengan target eksplisit harus menulis ke target itu, bukan
     // kembali ke Uri SAF / kunci LevelDB asal (bug data loss).
-    if (explicitTarget) {
-        a.ed.pickedFile = false;
-        a.ed.dbBacked = false;
-        a.pickedSaveUri.clear();
-        a.ed.dbKey.clear();
-    }
+    // Transactional: don't clear `pickedFile`/`dbBacked`/`pickedSaveUri`/
+    // `dbKey` up front; on FAILURE leave source routing + dirty intact.
     auto encoded = a.ed.levelDat ? nbt::serializeLevelDat(a.ed.doc) : nbt::serialize(a.ed.doc);
     if (!encoded.ok()) {
         err = nbt::errText(encoded.err);
@@ -3227,7 +3223,7 @@ bool saveDocument(AppState& a, const std::string& path, std::string& err,
     }
     // SAF-opened documents must be written back through their content Uri,
     // not to the private temp copy the file manager bridge made.
-    if (a.ed.pickedFile) {
+    if (!explicitTarget && a.ed.pickedFile) {
         if (!writePickedFile(a.pickedSaveUri, encoded.value)) {
             err = "Could not write to the original file";
             return false;
@@ -3237,7 +3233,7 @@ bool saveDocument(AppState& a, const std::string& path, std::string& err,
     }
     // Documents opened from a LevelDB key (player/world NBT in the drawer) must
     // be written BACK to that key, never to a file named like the key.
-    if (a.ed.dbBacked) {
+    if (!explicitTarget && a.ed.dbBacked) {
         if (!ldbPut(a.ed.dbKey, encoded.value)) {
             err = "Could not write LevelDB key";
             return false;
@@ -3247,6 +3243,14 @@ bool saveDocument(AppState& a, const std::string& path, std::string& err,
     }
     auto w = app::writeFileAtomic(path, encoded.value);
     if (!w.ok()) { err = w.detail; return false; }
+    if (explicitTarget) {
+        // Switch routing ONLY after output fully succeeded. Caller sets ed.path;
+        // keep `ed.path` untouched here until then.
+        a.ed.pickedFile = false;
+        a.ed.dbBacked = false;
+        a.pickedSaveUri.clear();
+        a.ed.dbKey.clear();
+    }
     a.ed.dirty = false;
     return true;
 }
@@ -5994,8 +5998,9 @@ namespace app {
 
 // Open the value editor for a node (type-specific, keyboard aware).
 void openValueEditor(AppState& a, uint32_t idx) {
+    if (idx >= a.ed.doc.arena.size()) return;         // corrupt/stale index
     const nbt::Node& n = a.ed.doc.arena[idx];
-    if (nbt::isContainer(n.type)) return;             // containers are navigated, not edited
+    if (!nbt::isScalar(n.type)) return;               // only scalar tags, not containers/End/arrays
     a.valueOpen = true;
     a.valueIdx = idx;
     a.valueIsArrayElement = false;
@@ -6077,6 +6082,15 @@ void commitValue(AppState& a) {
     }
 
     bool wasArrayElement = a.valueIsArrayElement;
+    if (!wasArrayElement) {
+        // `a.valueType` must match actual scalar `dst.type`; don't write an
+        // unread payload member or a now-stale type.
+        if (!nbt::isScalar(dst.type) || dst.type != a.valueType) {
+            a.valueError = "The tag no longer exists.";
+            pushToast(a, a.valueError, a.theme.error);
+            return;
+        }
+    }
     snapshotUndo(a, wasArrayElement ? "edit array element" : "edit value");
     if (wasArrayElement) {
         if (!writeArrayElement(dst, a.valueArrayElementIndex, tmp.i)) {
@@ -6086,7 +6100,9 @@ void commitValue(AppState& a) {
         }
     } else if (a.valueType == nbt::Type::String) {
         dst.s = tmp.s;
-    } else if (a.valueType == nbt::Type::Float || a.valueType == nbt::Type::Double) {
+    } else if (a.valueType == nbt::Type::Float) {
+        dst.d = (double)(float)tmp.d;    // in-memory Float rounded to TAG_Float
+    } else if (a.valueType == nbt::Type::Double) {
         dst.d = tmp.d;
     } else {
         dst.i = tmp.i;
@@ -6107,6 +6123,8 @@ uint32_t treeTarget(AppState& a) {
     if (a.ed.selected >= 0 && a.ed.selected < (int)entries.size()) {
         const TreeEntry& e = entries[a.ed.selected];
         if (e.kind == TreeEntryKind::ArrayElement) return e.nodeIndex;
+        // `MoreElements` points at an array + offset, NOT a child container.
+        if (e.kind == TreeEntryKind::MoreElements) return e.nodeIndex;
         if (e.kind == TreeEntryKind::Node && e.nodeIndex < arena.size() &&
             isExpandable(arena[e.nodeIndex].type)) return e.nodeIndex;
         if (e.kind == TreeEntryKind::Node) return e.parent;
@@ -6129,11 +6147,13 @@ void commitAdd(AppState& a) {
     nbt::Type targetType = a.ed.doc.arena[cur].type;
 
     if (nbt::isList(targetType)) {
+        // Snapshot BEFORE changing `elemType` on an empty TAG_End list; original
+        // list type must be restorable by Undo. Empty TAG_End lists serialize.
+        snapshotUndo(a, "add list element");
         // List kosong bisa bertipe TAG_End; menambah elemen End membuat
         // dokumen gagal validasi saat disimpan. Naikkan ke Byte.
         if (a.ed.doc.arena[cur].elemType == nbt::Type::End)
             a.ed.doc.arena[cur].elemType = nbt::Type::Byte;
-        snapshotUndo(a, "add list element");
         nbt::Node n; n.type = a.ed.doc.arena[cur].elemType;
         a.ed.doc.arena[cur].kids.push_back((uint32_t)a.ed.doc.arena.size());
         a.ed.doc.arena.push_back(std::move(n));
@@ -6189,18 +6209,18 @@ void commitAdd(AppState& a) {
 }
 
 // Validate + apply a rename (compounds only, unique key).
-void commitRename(AppState& a) {
+bool commitRename(AppState& a) {   // true only on success; keep editing on failure
     std::string err;
     std::string name = gfx::trim(a.renameName);
     if (name.empty()) {
         a.addError = nbt::msgUnnamedTag();
         pushToast(a, nbt::msgUnnamedTag(), a.theme.error);
-        return;
+        return false;
     }
     if (!canRenameNode(a, a.renameIdx, name, err)) {
         a.addError = err;
         pushToast(a, err, a.theme.error);
-        return;
+        return false;
     }
     // Snapshot BEFORE the mutation; the previous order saved the already
     // renamed document, so undo could never restore the old name.
@@ -6209,7 +6229,7 @@ void commitRename(AppState& a) {
         a.ed.undoStack.pop_back();                 // defensive: validation already passed
         a.addError = err;
         pushToast(a, err, a.theme.error);
-        return;
+        return false;
     }
     a.renameOpen = false;
     a.keypadOpen = false;
@@ -6217,9 +6237,12 @@ void commitRename(AppState& a) {
     closeDialog(a);
     commit(a);
     pushToast(a, "Renamed to " + name, a.theme.success);
+    return true;
 }
 
 void openDeleteConfirmation(AppState& a, const TreeEntry& entry) {
+    // `MoreElements` is paging UI, not a child; never confirm whole-array removal.
+    if (entry.kind == TreeEntryKind::MoreElements) return;
     if (entry.kind == TreeEntryKind::ArrayElement) {
         if (entry.nodeIndex >= a.ed.doc.arena.size()) return;
         const nbt::Node& owner = a.ed.doc.arena[entry.nodeIndex];
@@ -7014,6 +7037,11 @@ inline void handleAction(AppState& a, int act) {
             TreeEntry entry = entries[a.ed.selected];
             std::vector<std::string> options;
             std::string optionType;
+            if (entry.kind == TreeEntryKind::MoreElements) {
+                // Only `Show more` applies; never run array-remove on paging row.
+                growArrayPage(a, entry.key);
+                break;
+            }
             if (entry.kind == TreeEntryKind::ArrayElement) {
                 const nbt::Node& owner = a.ed.doc.arena[entry.nodeIndex];
                 options.push_back("Edit");
@@ -7185,6 +7213,7 @@ inline void handleAction(AppState& a, int act) {
             if (a.ed.selected < 0 || !a.ed.filter.empty()) break;
             auto entries = cachedTreeItems(a);
             if (a.ed.selected >= (int)entries.size()) break;
+            if (entries[a.ed.selected].kind == TreeEntryKind::MoreElements) break;   // paging row isn't a tag
             openDeleteConfirmation(a, entries[a.ed.selected]);
             break; }
         case A_TREE_PASTE:
@@ -7582,7 +7611,8 @@ inline void handleAction(AppState& a, int act) {
             } else if (a.addOpen) {
                 commitAdd(a);
             } else if (a.renameOpen) {
-                commitRename(a);
+                if (commitRename(a)) { a.keypadOpen=false; a.keypadTarget.clear(); endNativeTextInput(); }
+                break;   // on failure keep renameOpen + keypad + name; on success already closed
             } else if (a.customKeyOpen && !gfx::trim(a.customKey).empty()) {
                 std::string chosen = gfx::trim(a.customKey);
                 closeDialog(a);
@@ -8780,6 +8810,11 @@ static void androidMain() {
         bool exitRequested = false;
         {
             std::lock_guard<std::mutex> lk(g_stateMutex);
+            // Apply pending IME text BEFORE actions are dispatched. Save /
+            // commit / add / rename / multiline events must see the newest
+            // full-text `onNativeTextChanged`, not `a.*` from a prior frame;
+            // `renderFrame` also drains afterwards but that is too late.
+            drainNativeText(a);
             dispatchTouch(a);
             dispatchPickerResult(a);   // SAF / OS file manager callback
             if (g_backRequested.exchange(false, std::memory_order_acq_rel)) back(a);
