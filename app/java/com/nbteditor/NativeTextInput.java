@@ -94,6 +94,20 @@ public final class NativeTextInput {
                     };
                     sEdit.addTextChangedListener(sWatcher);
                 }
+                // Re-entering an already-open field (e.g. user repositioning
+                // the cursor to delete in middle/front) must NOT `setText`
+                // again + `setSelection(0,len)`. That reset destroys cursor
+                // + selection + in-progress edit; preserve them.
+                boolean wasFocused = sEdit.hasFocus();
+                String current = sEdit.getText().toString();
+                boolean alreadyEditing = wasFocused && current.equals(text);
+                if (alreadyEditing) {
+                    sEdit.requestFocus();
+                    InputMethodManager imm = (InputMethodManager)
+                            activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) imm.showSoftInput(sEdit, InputMethodManager.SHOW_IMPLICIT);
+                    return;
+                }
                 sEdit.removeTextChangedListener(sWatcher);
                 int type = isNumeric
                         ? InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED |
@@ -104,10 +118,16 @@ public final class NativeTextInput {
                 sEdit.setSingleLine(!isMultiline);
                 sEdit.setImeOptions(isMultiline ? EditorInfo.IME_ACTION_NONE
                                                 : EditorInfo.IME_ACTION_DONE);
-                sEdit.setText(text);
-                // Pilih semua isi awal: mengetik mengganti nilai lama, bukan
-                // menempel di belakangnya (mis. "2" + "5" -> "25").
-                sEdit.setSelection(0, sEdit.length());
+                if (!current.equals(text)) {
+                    sEdit.setText(text);
+                }
+                // Select all ONLY when starting fresh; preserve cursor +
+                // selection when re-entering an already-editing field.
+                if (!wasFocused) {
+                    // Pilih semua isi awal: mengetik mengganti nilai lama,
+                    // bukan menempel di belakangnya (mis. "2"+"5"->"25").
+                    sEdit.setSelection(0, sEdit.length());
+                }
                 sEdit.addTextChangedListener(sWatcher);
                 sEdit.setVisibility(View.VISIBLE);
                 sEdit.requestFocus();
