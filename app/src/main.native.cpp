@@ -7722,12 +7722,15 @@ inline void handleAction(AppState& a, int act) {
             }
             break;
         case A_VALUE_SAVE:
+            if (a.pendingDocumentAct != 0) { handleAction(a, A_DOC_SAVE); break; }
             commitValue(a);
             break;
         case A_VALUE_CANCEL:
+            if (a.pendingDocumentAct != 0) { handleAction(a, A_DOC_CANCEL); break; }
             closeDialog(a);   // juga menutup IME & membersihkan semua mode
             break;
         case A_TREE_ADD_DONE:
+            if (a.pendingDocumentAct != 0) { handleAction(a, A_DOC_SAVE); break; }
             commitAdd(a);
             break;
 
@@ -8026,6 +8029,7 @@ inline void handleAction(AppState& a, int act) {
             a.keypadNumeric = !a.keypadNumeric;
             break;
         case A_KEY_ENTER: {
+            if (a.pendingDocumentAct != 0) { handleAction(a, a.dialog.posAction); break; }
             // commit the buffer into its target
             if (a.valueOpen) {
                 commitValue(a);
@@ -8035,9 +8039,8 @@ inline void handleAction(AppState& a, int act) {
                 if (commitRename(a)) { a.keypadOpen=false; a.keypadTarget.clear(); endNativeTextInput(); }
                 break;   // on failure keep renameOpen + keypad + name; on success already closed
             } else if (a.customKeyOpen && !gfx::trim(a.customKey).empty()) {
-                std::string chosen = gfx::trim(a.customKey);
-                closeDialog(a);
-                openDbKeyEditor(a, chosen);
+                handleAction(a, A_CUSTOM_KEY_OK);   // shared unsaved + key preservation
+                break;
             } else if (a.keypadTarget == "flatThickness") {
                 int64_t v = a.flatDraft.empty() ? 0 : std::atoll(a.flatDraft.c_str());
                 if (v > 0 && a.ed.selected >= 0 && a.ed.selected < (int)a.flatLayers.size())
