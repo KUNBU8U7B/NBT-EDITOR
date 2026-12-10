@@ -2382,6 +2382,7 @@ enum Act {
     A_NAV_BIOMEDATA, A_NAV_PORTALS, A_NAV_ENTITIES, A_NAV_CUSTOM,
     A_MAP_TAP, A_MAP_SELECT, A_MAP_ENTITIES, A_ENTITY_PICK, A_PLAYER_PICK,
     A_CUSTOM_KEY_OK, A_FLAT_APPLY, A_HOME, A_HOME_CONFIRM, A_BACK,
+    A_DOC_SAVE, A_DOC_DISCARD, A_DOC_CANCEL,
 };
 
 // SAF (device file manager) modes. Mirror FilePickerActivity.MODE_* in Java.
@@ -2518,6 +2519,17 @@ struct AppState {
     // generic dialog
     ui::Dialog dialog;
     int dialogTargetIndex = -1;   // captured row target for destructive dialogs
+    // Unsaved-document confirmation: replay only after explicit Save/Discard;
+    // Cancel restores exactly the dialog + keyboard state that was interrupted.
+    int pendingDocumentAct = 0;
+    ui::Dialog pendingDocumentDialog;
+    int pendingDocumentTargetIndex = -1;
+    int pendingDocumentListScroll = 0;
+    int pendingDocumentListMax = 0;
+    float pendingDocumentListScrollF = 0.0f;
+    int64_t pendingDocumentListScrollLastMs = 0;
+    bool pendingDocumentKeypadOpen = false;
+    std::string pendingDocumentKeypadTarget;
     // toasts / progress
     std::vector<ui::Toast> toasts;
     bool progressOpen = false;
@@ -3185,7 +3197,10 @@ void listBrowseDir(AppState& a) {
 }
 
 // ---- document open / save ---------------------------------------------------
+bool documentOrValueInProgress(const AppState& a);
+
 bool openDocument(AppState& a, const std::string& path, bool levelDat, std::string& err) {
+    if (documentOrValueInProgress(a)) { err="Unsaved changes; Save, Discard, or Cancel first"; return false; }
     auto raw = app::readFile(path);
     if (!raw.ok()) { err = raw.detail; return false; }
     nbt::ParseOptions opt;
@@ -3311,6 +3326,55 @@ void closeDialog(AppState& a) {
     a.customKeyOpen = false;
     a.addError.clear();
     endNativeTextInput();   // tutup keyboard bawaan bila sedang aktif
+}
+
+void snapshotPendingDocumentDialog(AppState& a) {
+    a.pendingDocumentDialog = a.dialog;
+    a.pendingDocumentTargetIndex = a.dialogTargetIndex;
+    a.pendingDocumentListScroll = a.dialogListScroll;
+    a.pendingDocumentListMax = a.dialogListMax;
+    a.pendingDocumentListScrollF = a.dialogListScrollF;
+    a.pendingDocumentListScrollLastMs = a.dialogListScrollLastMs;
+    a.pendingDocumentKeypadOpen = a.keypadOpen;
+    a.pendingDocumentKeypadTarget = a.keypadTarget;
+}
+
+void restorePendingDocumentDialog(AppState& a) {
+    a.dialog = a.pendingDocumentDialog;
+    a.dialogTargetIndex = a.pendingDocumentTargetIndex;
+    a.dialogListScroll = a.pendingDocumentListScroll;
+    a.dialogListMax = a.pendingDocumentListMax;
+    a.dialogListScrollF = a.pendingDocumentListScrollF;
+    a.dialogListScrollLastMs = a.pendingDocumentListScrollLastMs;
+    a.keypadOpen = a.pendingDocumentKeypadOpen;
+    a.keypadTarget = a.pendingDocumentKeypadTarget;
+}
+
+bool documentOrValueInProgress(const AppState& a) {
+    return a.ed.open && (a.ed.dirty || a.valueOpen || a.addOpen || a.renameOpen || a.customKeyOpen);
+}
+
+bool guardUnsavedDocument(AppState& a, int retryAct) {
+    if (!documentOrValueInProgress(a)) return false;   // safe to switch
+    snapshotPendingDocumentDialog(a);
+    a.pendingDocumentAct = retryAct;
+    openDialog(a, "Unsaved changes",
+               "Save changes before switching documents? Unsaved changes will be lost.",
+               "Save", A_DOC_SAVE, "Discard", A_DOC_DISCARD, "Cancel", A_DOC_CANCEL);
+    return true;                                    // blocked pending choice
+}
+
+void runPendingDocumentSwitch(AppState& a) {
+    const int retryAct = a.pendingDocumentAct;
+    a.pendingDocumentAct = 0;
+    closeDialog(a);                                // disarm hidden IME + value dialogs
+    if (retryAct != 0) handleAction(a, retryAct);  // replay only after Save/Discard
+}
+
+void cancelPendingDocumentSwitch(AppState& a) {
+    a.pendingDocumentAct = 0;
+    restorePendingDocumentDialog(a);                // doc + `a.ed.dirty` untouched
+    // `end()` in `endNativeTextInput` must not run: Cancel preserves in-progress.
 }
 
 // ---- recent files -----------------------------------------------------------
@@ -5774,6 +5838,7 @@ void setScreen(AppState& a, int s) {
 // reference closes the world (DrawerActivity n() -> finish()) which lands on
 // MainActivity; walking a screen stack one entry at a time felt broken.
 void goHome(AppState& a) {
+    if (documentOrValueInProgress(a)) return;   // never silently `a.ed={}` + lose edits
     if (a.screen == S_MAP) {
         ldbClose();
         clearMapCaches();
@@ -5808,10 +5873,25 @@ void closeEditorToMap(AppState& a) {
     setScreen(a, S_MAP);
 }
 
+void popScreenTo(AppState& a, int s);
+
 void back(AppState& a) {
+    // Cancel pending Save-As launched by Unsaved changes, restoring rendered
+    // dialog + in-progress value + keypad; original document + dirty untouched.
+    if (a.screen == S_BROWSER && a.browseForSave && a.pendingDocumentAct != 0) {
+        a.pendingDocumentAct = 0;
+        a.browseForSave = false;
+        restorePendingDocumentDialog(a);
+        if (a.keypadOpen) beginNativeTextInput(a);   // `A_DOC_SAVE` disarmed it
+        popScreenTo(a, S_TREE);
+        return;
+    }
     // Modals close first, exactly like DrawerActivity's OnBackPressedCallback.
     if (a.drawerOpen) { a.drawerOpen = false; return; }
-    if (a.dialog.open) { closeDialog(a); return; }
+    if (a.dialog.open) {
+        if (a.pendingDocumentAct != 0) { cancelPendingDocumentSwitch(a); return; }
+        closeDialog(a); return;
+    }
     if (a.keypadOpen) {
         a.keypadOpen = false; a.keypadTarget.clear();
         endNativeTextInput(); return;
@@ -5820,10 +5900,7 @@ void back(AppState& a) {
     if (a.screen == S_HOME) { a.wantExit = true; return; }   // exit only from home
     // Preserve unsaved edits even after leaving the tree (e.g. via Help).
     if (a.ed.dirty && a.ed.open) {
-        openDialog(a, "Close NBT Editor",
-                   "Are you sure you want to close this NBT editor? Any unsaved changes will be lost.",
-                   "YES", A_HOME_CONFIRM, "NO", A_DIALOG_NEG);
-        return;
+        if (guardUnsavedDocument(a, A_HOME_CONFIRM)) return;
     }
     // Reference `.xapk`: exiting a nested edit/tag/part first returns to
     // **Show Map** with world open; a further BACK closes the world.
@@ -6552,6 +6629,7 @@ static bool readWorldSpawn(const std::string& folder, int64_t& sx, int64_t& sz) 
 // Open a map entity's raw NBT in the shared editor. The actorprefix key is
 // remembered so Save writes back into LevelDB (like the reference f0.a).
 static bool openEntityEditor(AppState& a, const EntityChoice& ent) {
+    if (documentOrValueInProgress(a)) return false;   // never reset in-progress NBT
     if (ent.nbt.empty()) return false;
     nbt::ParseOptions opt;
     auto r = nbt::parseBytes(ent.nbt.data(), ent.nbt.size(), "entity", opt);
@@ -6574,6 +6652,7 @@ static bool openEntityEditor(AppState& a, const EntityChoice& ent) {
 
 // Enter the reference DrawerActivity equivalent: Show Map + aside drawer.
 static void enterWorldEditor(AppState& a, const WorldInfo& w) {
+    if (documentOrValueInProgress(a)) return;   // caller supplies Save/Discard/Cancel
     a.activeWorldFolder = w.folder;
     a.activeWorldName = w.displayName.empty() ? w.internalName : w.displayName;
     a.activeWorldIcon = w.iconPath;
@@ -6683,6 +6762,7 @@ static void showEntityChoiceDialog(AppState& a, const std::string& title,
 // ~local_player, Overworld, …) dan daftar Multiplayer NBT. Parsing di worker
 // karena AutonomousEntities/player bisa beberapa MB.
 static void openDbKeyEditor(AppState& a, const std::string& dbkeyStr) {
+    if (documentOrValueInProgress(a)) return;   // caller supplies Save/Discard/Cancel
     appWorker().post([&a, dbkeyStr]() {
         std::vector<uint8_t> dbkey(dbkeyStr.begin(), dbkeyStr.end());
         std::vector<uint8_t> raw = ldbGet(dbkey);
@@ -6709,6 +6789,12 @@ static void openDbKeyEditor(AppState& a, const std::string& dbkeyStr) {
         if (!haveDoc) {
             pushToast(a, "No NBT data found.", errMsg.empty()
                       ? a.theme.onSurfaceMuted : a.theme.error);
+            return;
+        }
+        // User may have edited the currently open document while async reading.
+        // Never reset `a.ed` in that case. A caller can use Save/Discard/Cancel.
+        if (documentOrValueInProgress(a)) {
+            pushToast(a, "Unsaved changes. Save, Discard, or Cancel before switching.", a.theme.error);
             return;
         }
         a.ed = EditorState{};
@@ -6871,11 +6957,13 @@ inline void handleAction(AppState& a, int act) {
                 }
             }
             if (hits.size() == 1) {
+                if (guardUnsavedDocument(a, A_MAP_TAP)) break;
                 if (openEntityEditor(a, hits[0])) {
                     pushToast(a, "Editing " + hits[0].identifier, a.theme.primary);
                     break;
                 }
             } else if (hits.size() > 1) {
+                if (guardUnsavedDocument(a, A_MAP_TAP)) break;
                 showEntityChoiceDialog(a, "Entities at (" + std::to_string(wx) + ", " +
                                        std::to_string(wz) + ")", std::move(hits));
                 break;
@@ -6918,6 +7006,7 @@ inline void handleAction(AppState& a, int act) {
             break; }
         case A_ENTITY_PICK: {
             if (a.ed.selected < 0 || a.ed.selected >= (int)a.entityChoices.size()) break;
+            if (guardUnsavedDocument(a, A_ENTITY_PICK)) break;
             EntityChoice ent = a.entityChoices[a.ed.selected];
             closeDialog(a);
             if (!openEntityEditor(a, ent))
@@ -6925,11 +7014,13 @@ inline void handleAction(AppState& a, int act) {
             break; }
         case A_PLAYER_PICK: {
             if (a.ed.selected < 0 || a.ed.selected >= (int)a.playerKeys.size()) break;
+            if (guardUnsavedDocument(a, A_PLAYER_PICK)) break;
             std::string chosen = a.playerKeys[a.ed.selected];
             closeDialog(a);
             openDbKeyEditor(a, chosen);
             break; }
         case A_CUSTOM_KEY_OK: {
+            if (guardUnsavedDocument(a, A_CUSTOM_KEY_OK)) break;
             std::string chosen = gfx::trim(a.customKey);
             if (chosen.empty()) {
                 pushToast(a, "Enter a database key", a.theme.error);
@@ -6951,12 +7042,14 @@ inline void handleAction(AppState& a, int act) {
             endNativeTextInput();
             break; }
         case A_NAV_CHANGE_WORLD:
+            if (guardUnsavedDocument(a, A_NAV_CHANGE_WORLD)) break;
             // Reference: closes the world and returns to MainActivity (home).
             a.drawerOpen = false;
             a.drawerSelected = A_NAV_MAP;
             goHome(a);
             break;
         case A_NAV_WORLD_NBT: {
+            if (guardUnsavedDocument(a, A_NAV_WORLD_NBT)) break;
             a.drawerOpen = false;
             a.drawerSelected = A_NAV_WORLD_NBT;
             std::string lvl = joinPath(a.activeWorldFolder, "level.dat");
@@ -6968,6 +7061,7 @@ inline void handleAction(AppState& a, int act) {
         case A_NAV_OVERWORLD: case A_NAV_NETHER: case A_NAV_END:
         case A_NAV_BIOMEDATA: case A_NAV_PORTALS: case A_NAV_ENTITIES:
         case A_NAV_CUSTOM: {
+            if (guardUnsavedDocument(a, act)) break;
             a.drawerOpen = false;
             a.drawerSelected = act;
             const char* key = "";
@@ -7081,11 +7175,13 @@ inline void handleAction(AppState& a, int act) {
 
         // ---------- home ----------
         case A_OPEN_NBT:
+            if (guardUnsavedDocument(a, A_OPEN_NBT)) break;
             // OS file manager (SAF) instead of the internal browser.
             pushToast(a, "Choose an NBT file", a.theme.onSurfaceMuted);
             launchFilePicker(PICK_OPEN_NBT);
             break;
         case A_NEW_NBT: {
+            if (guardUnsavedDocument(a, A_NEW_NBT)) break;
             a.ed = EditorState{};
             a.ed.doc = newRootCompound();
             a.ed.levelDat = false;
@@ -7097,6 +7193,7 @@ inline void handleAction(AppState& a, int act) {
             pushToast(a, "New document - tap + to add tags", a.theme.onSurfaceMuted);
             break; }
         case A_RECENT_PICK: {
+            if (guardUnsavedDocument(a, A_RECENT_PICK)) break;
             int idx = a.ed.selected;
             if (idx >= 0 && idx < (int)a.recent.size()) {
                 std::string p = a.recent[idx];
@@ -7137,6 +7234,11 @@ inline void handleAction(AppState& a, int act) {
             }
             if (mode == PICK_OPEN_NBT) {
                 bool levelDat = (toLowerCopy(baseName(name)) == "level.dat");
+                if (guardUnsavedDocument(a, A_PICK_RESULT)) {
+                    a.pickerPending = true; a.pickerMode = mode; a.pickerResult = result;
+                    a.pickerPath = path; a.pickerName = name;
+                    break;                         // SAF result retained for retry
+                }
                 std::string e;
                 if (!openDocument(a, path, levelDat, e))
                     pushToast(a, "Not a valid NBT file: " + e, a.theme.error);
@@ -7184,12 +7286,17 @@ inline void handleAction(AppState& a, int act) {
                         a.ed.path = target;
                         pushToast(a, "Saved to " + target, a.theme.success);
                         addRecent(a, target);
-                        popScreenTo(a, S_TREE);
+                        if (a.pendingDocumentAct != 0) {
+                            runPendingDocumentSwitch(a);   // only after explicitTarget output success
+                        } else {
+                            popScreenTo(a, S_TREE);
+                        }
                     } else {
                         pushToast(a, "Save failed: " + err, a.theme.error);
                     }
                 } else {
                     bool levelDat = (toLowerCopy(baseName(p)) == "level.dat");
+                    if (guardUnsavedDocument(a, A_FILE_SELECT)) break;
                     if (!openDocument(a, p, levelDat, err)) {
                         pushToast(a, "Not a valid NBT file: " + err, a.theme.error);
                     } else addRecent(a, p);
@@ -7224,6 +7331,7 @@ inline void handleAction(AppState& a, int act) {
             break;
         case A_WORLD_EDIT:
             if (a.ed.selected >= 0 && a.ed.selected < (int)a.worlds.size()) {
+                if (guardUnsavedDocument(a, A_WORLD_EDIT)) break;
                 auto& w = a.worlds[a.ed.selected];
                 if (w.encrypted) {
                     openDialog(a, "Encrypted World",
@@ -7354,7 +7462,71 @@ inline void handleAction(AppState& a, int act) {
         case A_BACK:
             back(a);
             break;
+        case A_DOC_CANCEL:
+            cancelPendingDocumentSwitch(a);   // original doc + in-progress preserved
+            break;
+        case A_DOC_DISCARD:
+            a.ed.dirty=false;                 // explicitly chosen; replacement follows
+            runPendingDocumentSwitch(a);
+            break;
+        case A_DOC_SAVE: {
+            std::string err;
+            // Flush rendered value/add/rename first. Failed validation blocks
+            // `saveDocument` + pending navigation; currently in-progress value
+            // + original tag + rendered keyboard remain + explicit choices.
+            if (a.valueOpen) {
+                commitValue(a);
+                if (a.valueOpen) {
+                    a.dialog.message = "Save failed: " + a.valueError +
+                        ". Save again, discard changes, or cancel.";
+                    a.dialog.open = true;
+                    break;
+                }
+            } else if (a.addOpen) {
+                commitAdd(a);
+                if (a.addOpen) {
+                    a.dialog.message = "Save failed: " + a.addError +
+                        ". Save again, discard changes, or cancel.";
+                    a.dialog.open = true;
+                    break;
+                }
+            } else if (a.renameOpen) {
+                if (!commitRename(a)) {
+                    a.dialog.message = "Save failed: " + a.addError +
+                        ". Save again, discard changes, or cancel.";
+                    a.dialog.open = true;
+                    break;
+                }
+            } else if (a.customKeyOpen) {
+                closeDialog(a);   // custom key itself isn't an NBT change; pending retry follows after current doc saved
+            }
+            const bool hasTarget = !a.ed.path.empty() || a.ed.pickedFile || a.ed.dbBacked;
+            if (!hasTarget) {
+                // No silent `/sdcard/Download`; use existing transactional Save-As.
+                // `runPendingDocumentSwitch` only runs after explicitTarget output succeeds.
+                a.dialog = ui::Dialog{};
+                a.keypadOpen = false; a.keypadTarget.clear(); endNativeTextInput();
+                a.browseForSave = true;
+                a.browseDir = a.ed.path.empty() ? "/sdcard/Download" : parentPath(a.ed.path);
+                listBrowseDir(a);
+                setScreen(a, S_BROWSER);
+                break;                         // `a.pendingDocumentAct` retained
+            }
+            std::string p = a.ed.path;
+            if (!saveDocument(a, p, err)) {
+                // Keep original + `a.ed.dirty`; block pending switch. Confirmation
+                // remains rendered with Save/Discard/Cancel + honest error.
+                a.dialog.message = "Save failed: " + err +
+                    ". Save again, discard changes, or cancel.";
+                a.dialog.open = true;
+                break;
+            }
+            a.ed.path = p;
+            pushToast(a, "Saved", a.theme.success);
+            runPendingDocumentSwitch(a);
+            break; }
         case A_HOME:
+            if (guardUnsavedDocument(a, A_HOME)) break;
             goHome(a);
             break;
         case A_HOME_CONFIRM:
@@ -7710,6 +7882,15 @@ inline void handleAction(AppState& a, int act) {
                 int chosen = act == A_DIALOG_POS ? a.dialog.posAction :
                              act == A_DIALOG_NEG ? a.dialog.negAction : a.dialog.neuAction;
                 bool ok = (act == A_DIALOG_POS);
+
+                // Unsaved-document confirmation temporarily overlays an
+                // already-open value/add/rename/custom dialog. Route rendered
+                // A_DIALOG_* buttons to A_DOC_* first; don't commit/cancel
+                // the interrupted editor or accidentally clear `a.ed.dirty`.
+                if (a.pendingDocumentAct != 0 && chosen != 0 &&
+                    chosen != A_DIALOG_POS && chosen != A_DIALOG_NEG && chosen != A_DIALOG_NEU) {
+                    handleAction(a, chosen); break;
+                }
 
                 // value editor / add tag / rename dialogs own their own buttons
                 if (a.valueOpen) {
@@ -12882,6 +13063,213 @@ static ui::Node buildKeypadResult(AppState& a) {
         app::g_pendingText.push_back("Renamed123"); bool renameOk=app::commitRename(r);
         check(renameOk && r.ed.doc.arena[ri].name=="Renamed123" && app::g_pendingText.empty(),
               "M73 final pending IME event before rename commit", r.ed.doc.arena[ri].name);
+    }
+
+    // Unsaved document switching must offer Save / Discard / Cancel; it must
+    // never silently reset `a.ed`, mark dirty clean, or discard in-progress.
+    {
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.open=true; s.ed.dirty=true; s.ed.path="existing.dat";
+        uint32_t child=(uint32_t)s.ed.doc.arena.size(); nbt::Node n; n.type=nbt::Type::String; n.name="Original"; n.s="changed";
+        s.ed.doc.arena.push_back(std::move(n)); s.ed.doc.arena[s.ed.doc.root].kids.push_back(child);
+        size_t arenaBefore=s.ed.doc.arena.size();
+        handleAction(s,A_HOME);
+        check(s.ed.open && s.ed.dirty && s.ed.doc.arena.size()==arenaBefore &&
+              s.ed.doc.arena[child].name=="Original" && s.dialog.open,
+              "M74 dirty A_HOME asks instead of silently discarding");
+    }
+
+    // M75 rendered Save / Discard / Cancel + exact restoration + failure.
+    {
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.open=true; s.ed.dirty=true; s.ed.path="keep.dat";
+        uint32_t child=(uint32_t)s.ed.doc.arena.size(); nbt::Node n; n.type=nbt::Type::String; n.name="Original"; n.s="changed";
+        s.ed.doc.arena.push_back(std::move(n)); s.ed.doc.arena[s.ed.doc.root].kids.push_back(child);
+        s.valueOpen=true; s.valueText="in-progress"; s.valueType=nbt::Type::String; s.valueIdx=child;
+        s.keypadOpen=true; s.keypadTarget="value"; s.dialog.open=true; s.dialog.title="Edit";
+        s.dialog.pos="SAVE"; s.dialog.neg="CANCEL";
+        const size_t arenaBefore=s.ed.doc.arena.size();
+        handleAction(s,A_HOME);   // overwrites rendered dialog with unsaved choice
+        check(s.dialog.open && s.dialog.title=="Unsaved changes" &&
+              s.dialog.pos=="Save" && s.dialog.neg=="Discard" && s.dialog.neu=="Cancel" &&
+              s.dialog.posAction==A_DOC_SAVE && s.dialog.negAction==A_DOC_DISCARD &&
+              s.dialog.neuAction==A_DOC_CANCEL, "M75 rendered Save Discard Cancel buttons");
+        check(s.valueOpen && s.valueText=="in-progress" && s.keypadOpen && s.keypadTarget=="value",
+              "M75 confirmation does not destroy in-progress value + keypad");
+        handleAction(s,A_DOC_CANCEL);
+        check(s.ed.open && s.ed.dirty && s.ed.doc.arena.size()==arenaBefore &&
+              s.ed.doc.arena[child].s=="changed" && s.ed.doc.arena[child].name=="Original" &&
+              s.ed.path=="keep.dat" && s.screen==S_TREE && s.pendingDocumentAct==0 &&
+              s.dialog.title=="Edit" && s.dialog.pos=="SAVE" && s.dialog.neg=="CANCEL" &&
+              s.valueOpen && s.valueText=="in-progress" && s.keypadOpen && s.keypadTarget=="value",
+              "M75 Cancel restores document + dirty + rendered value + keyboard + dialog");
+    }
+    {
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.open=true; s.ed.dirty=true; s.ed.path="old.dat";
+        uint32_t oldChild=(uint32_t)s.ed.doc.arena.size(); nbt::Node n; n.type=nbt::Type::Int; n.name="Old"; n.i=999;
+        s.ed.doc.arena.push_back(std::move(n)); s.ed.doc.arena[s.ed.doc.root].kids.push_back(oldChild);
+        handleAction(s,A_NEW_NBT); handleAction(s,A_DOC_DISCARD);
+        check(s.ed.open && s.ed.dirty && s.ed.doc.arena.size()==1 &&
+              s.ed.doc.arena[s.ed.doc.root].kids.empty() && s.ed.path.empty() &&
+              !s.valueOpen && !s.addOpen && !s.renameOpen && !s.customKeyOpen && !s.keypadOpen &&
+              !s.dialog.open && s.pendingDocumentAct==0, "M75 explicit Discard replaces document");
+    }
+    {
+        namespace fs=std::filesystem; std::error_code ec;
+        fs::path dir=fs::temp_directory_path()/"nbt-unsaved-m75"; fs::create_directories(dir,ec);
+        fs::path out=dir/"saved.dat"; fs::remove(out,ec);
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.open=true; s.ed.dirty=true; s.ed.path=out.string();
+        uint32_t child=(uint32_t)s.ed.doc.arena.size(); nbt::Node n; n.type=nbt::Type::String; n.name="Saved"; n.s="old";
+        s.ed.doc.arena.push_back(std::move(n)); s.ed.doc.arena[s.ed.doc.root].kids.push_back(child);
+        s.ed.doc.arena[child].s="new value"; s.ed.pathIdx={s.ed.doc.root};
+        handleAction(s,A_HOME); handleAction(s,A_DOC_SAVE);
+        bool home=s.screen==S_HOME && !s.ed.open && !s.ed.dirty && s.pendingDocumentAct==0;
+        bool fileWritten=fs::exists(out,ec);
+        AppState r=makeState(360,780); std::string e;
+        bool reopened=fileWritten && openDocument(r,out.string(),false,e);
+        bool content=reopened;
+        if(reopened) {
+            bool found=false;
+            for(const auto& x:r.ed.doc.arena) {
+                if(x.name=="Saved" && x.type==nbt::Type::String && x.s=="new value") found=true;
+            }
+            content=found;
+        }
+        check(home && content, "M75 Save saves + only then proceeds + persisted content", e);
+    }
+    {
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.open=true; s.ed.dirty=true;
+        uint32_t child=(uint32_t)s.ed.doc.arena.size(); nbt::Node n; n.type=nbt::Type::String; n.name="Original"; n.s="changed";
+        s.ed.doc.arena.push_back(std::move(n)); s.ed.doc.arena[s.ed.doc.root].kids.push_back(child);
+        s.ed.path="/definitely-missing-parent-nbt-editor/nope.dat";
+        const size_t arenaBefore=s.ed.doc.arena.size(); const int pendingRetry=A_NAV_CHANGE_WORLD;
+        handleAction(s,A_NAV_CHANGE_WORLD);       // actual pending retry, not A_HOME
+        check(s.pendingDocumentAct==pendingRetry, "M75 A_NAV_* pending replay");
+        handleAction(s,A_DOC_SAVE);
+        check(s.screen!=S_HOME && s.ed.open && s.ed.dirty && s.ed.doc.arena.size()==arenaBefore &&
+              s.ed.doc.arena[child].name=="Original" && s.ed.doc.arena[child].s=="changed" &&
+              s.ed.path=="/definitely-missing-parent-nbt-editor/nope.dat" &&
+              s.pendingDocumentAct==pendingRetry && s.dialog.open &&
+              s.dialog.posAction==A_DOC_SAVE && s.dialog.negAction==A_DOC_DISCARD &&
+              s.dialog.neuAction==A_DOC_CANCEL && s.dialog.message.find("Save failed:")==0,
+              "M75 failed Save blocks pending switch + preserves document + dirty + choices", s.dialog.message);
+        handleAction(s,A_DOC_CANCEL); check(s.ed.dirty, "M75 Cancel after failed Save keeps dirty");
+    }
+
+    // M76 Close NBT Editor + Close World unsaved routes share Save/Discard/Cancel.
+    {
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.open=true; s.ed.dirty=true; s.ed.path="x.dat";
+        back(s);   // Close NBT Editor
+        check(s.dialog.open && s.dialog.pos=="Save" && s.dialog.neg=="Discard" && s.dialog.neu=="Cancel" &&
+              s.pendingDocumentAct==A_HOME_CONFIRM, "M76 Close NBT Editor Save Discard Cancel");
+        handleAction(s,A_DOC_CANCEL); check(s.screen==S_TREE && s.ed.dirty, "M76 Close NBT Cancel");
+        back(s); back(s);   // confirmation + system BACK as rendered cancel route
+        check(!s.dialog.open && s.pendingDocumentAct==0, "M76 BACK cancels pending confirmation",
+              "dialog=" + std::to_string(s.dialog.open?1:0) + " pending=" + std::to_string(s.pendingDocumentAct));
+    }
+    {
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.open=true; s.ed.dirty=true; s.ed.open=true;
+        s.activeWorldFolder="world"; s.ed.dbBacked=false; s.ed.dbKey={'x'};
+        back(s); handleAction(s,A_DOC_DISCARD);   // retry close NBT only, world remains
+        check(s.screen==S_MAP && s.ed.open && !s.ed.dirty && s.pendingDocumentAct==0,
+              "M76 Close NBT Discard returns Show Map world remains");
+        // Close World separately must guard `goHome`, not silently `a.ed={}`.
+        s.ed.dirty=true; s.screen=S_MAP; s.ed.open=true;
+        handleAction(s,A_NAV_CHANGE_WORLD); check(s.pendingDocumentAct==A_NAV_CHANGE_WORLD, "M76 Close World pending");
+        handleAction(s,A_DOC_DISCARD); check(!s.ed.open && !s.ed.dirty && s.screen==S_HOME, "M76 Close World Discard");
+    }
+    {
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.open=true; s.ed.dirty=true;
+        handleAction(s,A_HOME); check(s.pendingDocumentAct==A_HOME, "M76 Close World A_HOME pending");
+        handleAction(s,A_DOC_CANCEL); check(s.ed.open && s.ed.dirty, "M76 Close World Cancel");
+    }
+
+    // M77 in-progress rendered value/add/rename + pending IME aren't bypassed.
+    {
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.open=true; s.ed.dirty=false;
+        s.ed.path=(fs::temp_directory_path()/"nbt-unsaved-m77.dat").string();
+        uint32_t child=(uint32_t)s.ed.doc.arena.size(); nbt::Node n; n.type=nbt::Type::Byte; n.name="num"; n.i=7;
+        s.ed.doc.arena.push_back(std::move(n)); s.ed.doc.arena[s.ed.doc.root].kids.push_back(child);
+        s.valueOpen=true; s.valueType=nbt::Type::Byte; s.valueNumeric=true; s.valueText="999"; s.valueIdx=child;
+        s.keypadOpen=true; s.keypadTarget="value";
+        handleAction(s,A_HOME); check(s.pendingDocumentAct==A_HOME, "M77 in-progress value triggers confirmation");
+        handleAction(s,A_DOC_SAVE);
+        check(s.valueOpen && s.keypadOpen && s.valueText=="999" &&
+              s.ed.doc.arena[child].i==7 && s.pendingDocumentAct==A_HOME &&
+              s.dialog.open && s.dialog.message.find("Save failed:")==0,
+              "M77 invalid in-progress value + original tag preserved on failed Save", s.dialog.message);
+        // Correct + retry Save after explicit correction; no silent reset.
+        s.valueText="12"; handleAction(s,A_DOC_SAVE);   // failed dialog currently open; choose Save
+        check(!s.ed.open, "M77 corrected value Save can proceed");
+    }
+
+    // M78 no-target Save uses transactional Save-As; pending only after output.
+    {
+        namespace fs=std::filesystem; std::error_code ec;
+        fs::path dir=fs::temp_directory_path()/"nbt-unsaved-m78-dir"; fs::create_directories(dir,ec);
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.open=true; s.ed.dirty=true; s.ed.path="";
+        s.ed.doc.arena[s.ed.doc.root].kids.clear(); s.ed.pathIdx={s.ed.doc.root};
+        s.dialog.open=true; s.dialog.title="Editor"; s.keypadOpen=false;
+        s.browseDir=dir.string();
+        handleAction(s,A_HOME); handleAction(s,A_DOC_SAVE);   // no target
+        check(s.screen==S_BROWSER && s.browseForSave && s.pendingDocumentAct==A_HOME &&
+              s.ed.dirty && s.ed.doc.arena.size()==1, "M78 no-target Save routes Save-As + pending retained");
+        // Explicit cancel returns original rendered + in-progress + source routing.
+        back(s); check(s.screen==S_TREE && !s.browseForSave && s.pendingDocumentAct==0 &&
+                       s.ed.dirty && s.ed.path.empty() && s.dialog.title=="Editor", "M78 Save-As Cancel restores");
+        // Retry + choose a directory; output + explicitTarget then pending runs.
+        handleAction(s,A_HOME); handleAction(s,A_DOC_SAVE);
+        s.ed.selected=0; s.browseEntries={dir.string()}; s.browseIsDir={true}; s.browseForSave=true;
+        handleAction(s,A_FILE_SELECT);   // rendered directory pick
+        check(s.screen==S_HOME && !s.ed.open && s.pendingDocumentAct==0, "M78 Save-As success resumes pending",
+              "screen="+std::to_string(s.screen)+" pending="+std::to_string(s.pendingDocumentAct));
+    }
+
+    // M79 actual rendered A_DIALOG_* buttons route unsaved confirmation first.
+    {
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.open=true; s.ed.dirty=true;
+        uint32_t child=(uint32_t)s.ed.doc.arena.size(); nbt::Node n; n.type=nbt::Type::String; n.name="Name"; n.s="original";
+        s.ed.doc.arena.push_back(std::move(n)); s.ed.doc.arena[s.ed.doc.root].kids.push_back(child);
+        s.valueOpen=true; s.valueText="edited in progress"; s.valueType=nbt::Type::String; s.valueIdx=child;
+        s.keypadOpen=true; s.keypadTarget="value"; s.valueError="old error";
+        handleAction(s,A_HOME);   // valueOpen + rendered value + pending doc switch
+        check(s.dialog.posAction==A_DOC_SAVE && s.dialog.negAction==A_DOC_DISCARD &&
+              s.dialog.neuAction==A_DOC_CANCEL, "M79 rendered dialog action ids");
+        handleAction(s,A_DIALOG_NEU);   // actual rendered Cancel button
+        check(s.valueOpen && s.valueText=="edited in progress" && s.keypadOpen &&
+              s.keypadTarget=="value" && s.ed.doc.arena[child].s=="original" && s.ed.dirty &&
+              s.pendingDocumentAct==0, "M79 rendered Cancel restores interrupted value + keypad + document");
+        handleAction(s,A_HOME); handleAction(s,A_DIALOG_NEG);   // actual rendered Discard
+        check(!s.ed.open && !s.valueOpen && !s.keypadOpen && s.pendingDocumentAct==0,
+              "M79 rendered Discard proceeds without committing interrupted value");
+    }
+
+    {
+        namespace fs=std::filesystem; std::error_code ec;
+        fs::path output=fs::temp_directory_path()/"nbt-rendered-m79.dat"; fs::remove(output,ec);
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.open=true; s.ed.dirty=false;
+        s.ed.path=output.string(); s.ed.pathIdx={s.ed.doc.root};
+        uint32_t child=(uint32_t)s.ed.doc.arena.size(); nbt::Node n; n.type=nbt::Type::String; n.name="Name"; n.s="original";
+        s.ed.doc.arena.push_back(std::move(n)); s.ed.doc.arena[s.ed.doc.root].kids.push_back(child);
+        s.valueOpen=true; s.valueText="edited + saved"; s.valueType=nbt::Type::String; s.valueIdx=child;
+        s.keypadOpen=true; s.keypadTarget="value";
+        handleAction(s,A_HOME); handleAction(s,A_DIALOG_POS);   // actual rendered Save
+        check(!s.ed.open && !s.ed.dirty && s.pendingDocumentAct==0 && fs::exists(output,ec),
+              "M79 rendered Save commits value + saves + proceeds");
+        AppState r=makeState(360,780); std::string e;
+        bool reopened=openDocument(r,output.string(),false,e); bool found=false;
+        if(reopened){ for(const auto& x:r.ed.doc.arena) if(x.name=="Name" && x.s=="edited + saved") found=true; }
+        check(found, "M79 rendered Save output contains committed rendered value", e);
     }
 
     // M69c: CSS-lite naming aliases + @keyframes + keyframe selectors.
