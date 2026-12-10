@@ -13,6 +13,8 @@ import android.os.Bundle;
  */
 public class MainActivity extends NativeActivity {
 
+    private static MainActivity sSelf;
+
     static {
         System.loadLibrary("nbt");
     }
@@ -33,6 +35,18 @@ public class MainActivity extends NativeActivity {
     public static boolean writeBytes(String uri, byte[] bytes) {
         return FilePickerActivity.writeBytes(uri, bytes);
     }
+
+    /** Place cursor/selection in the currently-editing value. */
+    public static void requestSelection(int start, int end) {
+        final MainActivity self = sSelf;
+        if (self == null) return;
+        self.runOnUiThread(new Runnable() {
+            @Override public void run() { NativeTextInput.requestSelection(start, end); }
+        });
+    }
+
+    /** Rendered caret mirror. */
+    public static native void onNativeSelectionChanged(int start, int end);
 
     /** Diteruskan dari EditText transparan (keyboard bawaan perangkat). */
     public static native void onNativeTextChanged(String text);
@@ -59,6 +73,7 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        sSelf = this;
         // Dibutuhkan FilePickerActivity.openInMinecraft() walau SAF picker
         // belum pernah dibuka (misal langsung memilih "Open in Minecraft").
         FilePickerActivity.sContext = getApplicationContext();
@@ -73,6 +88,7 @@ public class MainActivity extends NativeActivity {
 
     @Override
     protected void onDestroy() {
+        if (sSelf == this) sSelf = null;
         // Tutup keyboard sebelum Activity hilang; mencegah IME mengirim teks
         // ke native setelah state dibebaskan.
         NativeTextInput.detach();

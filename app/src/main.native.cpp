@@ -2703,6 +2703,7 @@ static std::mutex g_stateMutex;
 // terpisah, lalu diterapkan oleh thread render di drainNativeText() (anti-ANR).
 static std::mutex g_textMutex;
 static std::vector<std::string> g_pendingText;
+static std::atomic<int> g_nativeSelStart{0};   // rendered-caret mirror
 
 static void applyNativeText(AppState& a, const std::string& text) {
     if (!a.keypadOpen) return;   // IME bisa kirim setelah field ditutup
@@ -4902,9 +4903,21 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
                 c.textWrapped({r.x + 8, r.y + 16, r.w - 16, r.h - 20}, shown,
                               n.value.empty() ? th.onSurfaceMuted : th.onSurface);
             } else {
-                c.textEllipsis({r.x + 8, r.y + 16, r.w - 16, r.h - 18},
-                               n.value.empty() ? "(empty)" : n.value,
-                               n.value.empty() ? th.onSurfaceMuted : th.onSurface);
+                // Single-line value: if too long, scroll horizontally to keep
+                // caret + edited middle/front in view instead of only showing
+                // `(empty)`/truncated prefix. Value isn't hidden by full-select.
+                const std::string shown = n.value.empty() ? "(empty)" : n.value;
+                if (n.value.empty()) {
+                    c.textEllipsis({r.x + 8, r.y + 16, r.w - 16, r.h - 18}, shown, th.onSurfaceMuted);
+                } else {
+                    int innerW = std::max(1, r.w - 16);
+                    int fullW = c.textWidth(shown,1);
+                    int sel = g_nativeSelStart.load(std::memory_order_relaxed);
+                    int len=(int)n.value.size(); if(sel<0){sel=0;} if(sel>len){sel=len;}
+                    int caretW = c.textWidth(n.value.substr(0,(size_t)sel),1);
+                    int scrollX = fullW > innerW ? std::max(0, std::min(fullW - innerW, caretW - innerW + 8)) : 0;
+                    c.text(r.x + 8 - scrollX, r.y + 16, shown, th.onSurface);
+                }
             }
             // Kursor teks: user harus melihat di mana ketikan akan masuk.
             if (g_caretActive.load(std::memory_order_relaxed) &&
@@ -4921,10 +4934,21 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
                     cx = r.x + 8 + c.textWidth(lines.empty() ? "" : lines[last], 1);
                     c.fill({cx, r.y + 16 + (int)last * lineH, 2, gfx::kGlyphH - 2}, th.primary);
                 } else {
-                    const std::string shown = n.value.empty() ? "(empty)" : n.value;
-                    const std::string cut = gfx::ellipsizeForWidth(shown, std::max(1, r.w - 20), 1);
-                    cx = r.x + 8 + c.textWidth(cut, 1) + 1;
-                    cx = std::min(cx, r.right() - 6);
+                    // Rendered caret follows actual Android `EditText`
+                    // `getSelectionStart`, not artificial always-at-end.
+                    const std::string shown = n.value;   // `(empty)` placeholder isn't real value
+                    int len = (int)shown.size();
+                    int sel = g_nativeSelStart.load(std::memory_order_relaxed);
+                    if (sel < 0) { sel = 0; }
+                    if (sel > len) { sel = len; }
+                    const std::string prefix = shown.substr(0, (size_t)sel);
+                    int caretW = c.textWidth(prefix, 1);
+                    int innerW = std::max(1, r.w - 16);
+                    int fullW = c.textWidth(shown,1);
+                    int scrollX = fullW > innerW ? std::max(0, std::min(fullW - innerW, caretW - innerW + 8)) : 0;
+                    cx = r.x + 8 + caretW - scrollX;
+                    int clampHi = r.x + 8 + innerW - 2; if (cx > clampHi) cx=clampHi;
+                    int clampLo = r.x + 8; if (cx < clampLo) cx=clampLo;
                     c.fill({cx, cy, 2, gfx::kGlyphH - 2}, th.primary);
                 }
             }
@@ -8227,6 +8251,24 @@ static int shareMcWorldWithMinecraft(const std::string& fileName) {
     return status;
 }
 
+// Ask Android EditText to place cursor/selection inside currently editing value.
+void setNativeSelection(int start, int end) {
+    ANativeActivity* act = g_plat.activity.load(std::memory_order_acquire);
+    if (!act || !act->vm || !act->clazz) return;
+    JNIEnv* env=nullptr; bool attached=false;
+    jint rc=act->vm->GetEnv((void**)&env,JNI_VERSION_1_6);
+    if (rc==JNI_EDETACHED){ if(act->vm->AttachCurrentThread(&env,nullptr)!=JNI_OK) return; attached=true; }
+    else if (rc!=JNI_OK) return;
+    jclass cls=g_appActivityClass.load();
+    if (cls) {
+        jmethodID m=env->GetStaticMethodID(cls,"requestSelection","(II)V");
+        if(env->ExceptionCheck()){ env->ExceptionClear(); m=nullptr; }
+        if(m) env->CallStaticVoidMethod(cls,m,start,end);
+        if(env->ExceptionCheck()) env->ExceptionClear();
+    }
+    if (attached) act->vm->DetachCurrentThread();
+}
+
 // ---- keyboard bawaan perangkat (IME) ---------------------------------------
 // Tidak ada lagi keyboard gambar: field memanggil EditText transparan di Java,
 // lalu setiap ketikan dikirim balik lewat onNativeTextChanged.
@@ -8298,6 +8340,12 @@ void endNativeTextInput() {
     }
     if (env->ExceptionCheck()) env->ExceptionClear();
     if (attached) act->vm->DetachCurrentThread();
+}
+
+extern "C" __attribute__((visibility("default")))
+void Java_com_nbteditor_MainActivity_onNativeSelectionChanged(JNIEnv*, jclass, jint start, jint /*end*/) {
+    if (start < 0) start = 0;
+    g_nativeSelStart.store(start, std::memory_order_relaxed);   // non-blocking; render reads
 }
 
 extern "C" __attribute__((visibility("default")))
@@ -8562,6 +8610,19 @@ static void crashHandler(int sig) {
 // drawn in the previous frame (ui::hitTest walks it in z-order), so no visible
 // button is unreachable. Drags inside a scroll container scroll instead of
 // tapping; holding still past the long-press limit fires actionLong.
+static int renderedCaretOffset(const std::string& text, int pixelX) {
+    if (text.empty() || pixelX <= 0) return 0;
+    int len=(int)text.size();
+    int target = pixelX;
+    int prev=0;
+    for (int i=1;i<=len;++i) {
+        int w=gfx::fontTextWidth(text.substr(0,(size_t)i),1);
+        if (w >= target) { return ((target - prev) < (w - target)) ? i - 1 : i; }
+        prev=w;
+    }
+    return len;   // rendered truncation: caller clamps to visible width
+}
+
 static void dispatchTouch(AppState& a) {
     std::vector<PendingEvent> evs;
     {
@@ -8760,7 +8821,30 @@ static void dispatchTouch(AppState& a) {
         bool longPress = (e.ms - a.touchDownMs) > 480;
         LOGI("native touch up (%d,%d) hit action=%d index=%d long=%d",
              ex, ey, hit->action, hit->index, longPress ? 1 : 0);
+        // Rendered field tap positions cursor in value (not always full
+        // selection/end). Coordinates are in app design units; field text is
+        // inset 8px; currently single-line fields. Full UTF-8 scrolling TODO.
+        bool wantCaret = hit->action == A_KEY_OPEN && hit->kind == ui::Kind::Field && !hit->multiline;
+        int caret = 0;
+        if (wantCaret) {
+            Rect hr = ui::transformedRect(*hit);
+            int px = ex - (hr.x + 8); if (px < 0) px = 0;
+            int innerW = std::max(1, hr.w - 16); if (px > innerW) px = innerW;
+            int fullW = gfx::fontTextWidth(hit->value,1);
+            // match rendered horizontal `scrollX` for long values
+            int len=(int)hit->value.size(); int oldSel=g_nativeSelStart.load(std::memory_order_relaxed);
+            if(oldSel<0){oldSel=0;} if(oldSel>len){oldSel=len;}
+            int oldCaretW = gfx::fontTextWidth(hit->value.substr(0,(size_t)oldSel),1);
+            int scrollX = fullW > innerW ? std::max(0, std::min(fullW - innerW, oldCaretW - innerW + 8)) : 0;
+            int absolutePx = px + scrollX; if (absolutePx > fullW) absolutePx = fullW;
+            caret = renderedCaretOffset(hit->value, absolutePx);
+        }
         dispatchHit(a, *hit, longPress);
+        if (hit->action == A_KEY_OPEN) {
+            if (wantCaret) setNativeSelection(caret, caret);
+            // `beginNativeTextInput` in dispatchHit called `setSelection(0,len)`
+            // on first focus; app rendered tap must then place at pressed pos.
+        }
     }
 }
 

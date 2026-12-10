@@ -76,7 +76,13 @@ public final class NativeTextInput {
                     sEdit = null; sWatcher = null;
                 }
                 if (sEdit == null) {
-                    sEdit = new EditText(activity);
+                    sEdit = new EditText(activity) {
+                        @Override protected void onSelectionChanged(int selStart, int selEnd) {
+                            super.onSelectionChanged(selStart, selEnd);
+                            try { MainActivity.onNativeSelectionChanged(selStart, selEnd); }
+                            catch (Throwable ignored) { }
+                        }
+                    };
                     sEdit.setBackgroundColor(Color.TRANSPARENT);
                     sEdit.setTextColor(Color.TRANSPARENT);
                     sEdit.setCursorVisible(false);
@@ -124,9 +130,11 @@ public final class NativeTextInput {
                 // Select all ONLY when starting fresh; preserve cursor +
                 // selection when re-entering an already-editing field.
                 if (!wasFocused) {
-                    // Pilih semua isi awal: mengetik mengganti nilai lama,
-                    // bukan menempel di belakangnya (mis. "2"+"5"->"25").
-                    sEdit.setSelection(0, sEdit.length());
+                    // Do NOT `setSelection(0,length)` (full-select): pressing
+                    // any key would erase current value. Put caret at end on
+                    // first focus; rendered tap / arrow keys can move to
+                    // middle/front. Re-enter `alreadyEditing` preserves.
+                    sEdit.setSelection(sEdit.length());
                 }
                 sEdit.addTextChangedListener(sWatcher);
                 sEdit.setVisibility(View.VISIBLE);
@@ -147,6 +155,24 @@ public final class NativeTextInput {
             } catch (Throwable ignored) {
                 // Jangan pernah biarkan kegagalan IME merusak UI native.
             }
+            }
+        });
+    }
+
+    /** Set cursor / selection inside currently editing value; clamp to length. */
+    public static void requestSelection(int start, int end) {
+        final Activity activity = sActivity;   // unused, keep symmetry
+        if (activity == null) return;
+        activity.runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (sEdit == null) return;
+                    int len = sEdit.length();
+                    int s0 = Math.max(0, Math.min(start, len));
+                    int e0 = Math.max(0, Math.min(end, len));
+                    sEdit.requestFocus();
+                    sEdit.setSelection(s0, e0);
+                } catch (Throwable ignored) { }
             }
         });
     }
