@@ -4785,6 +4785,202 @@ inline void drawMapView(gfx::Canvas& c, AppState& a, Rect r) {
     c.popClip();
 }
 
+static int renderedUtf16Units(uint32_t codepoint) { return codepoint > 0xffff ? 2 : 1; }
+
+static int renderedUtf8ToUtf16Offset(const std::string& s, size_t byteOffset) {
+    if (byteOffset > s.size()) byteOffset = s.size();
+    size_t offset = 0;
+    int utf16Offset = 0;
+    while (offset < byteOffset && offset < s.size()) {
+        size_t length = 1;
+        const uint32_t codepoint = gfx::utf8DecodeAt(s, offset, &length);
+        if (length == 0 || offset + length > s.size()) length = 1;
+        const size_t next = offset + length;
+        if (next > byteOffset) break;   // caller supplies rendered boundaries; be safe
+        offset = next;
+        utf16Offset += renderedUtf16Units(codepoint);
+    }
+    return utf16Offset;
+}
+
+static size_t renderedUtf8FromUtf16Offset(const std::string& s, int utf16Target) {
+    const int lenTotal = renderedUtf8ToUtf16Offset(s, s.size());
+    if (utf16Target <= 0) return 0;
+    if (utf16Target >= lenTotal) return s.size();
+    size_t offset = 0;
+    int utf16Offset = 0;
+    while (offset < s.size()) {
+        size_t length = 1;
+        const uint32_t codepoint = gfx::utf8DecodeAt(s, offset, &length);
+        if (length == 0 || offset + length > s.size()) length = 1;
+        const size_t next = offset + length;
+        const int units = renderedUtf16Units(codepoint);
+        if (utf16Target <= utf16Offset) return offset;
+        if (utf16Target < utf16Offset + units) return offset;   // inside surrogate pair
+        if (utf16Target == utf16Offset + units) return next;
+        offset = next;
+        utf16Offset += units;
+    }
+    return s.size();
+}
+
+static int renderedUtf16Len(const std::string& s) { return renderedUtf8ToUtf16Offset(s, s.size()); }
+
+static size_t renderedUtf8SkipOne(const std::string& s, size_t offset) {
+    size_t length = 1;
+    (void)gfx::utf8DecodeAt(s, offset, &length);
+    if (length == 0 || offset + length > s.size()) length = 1;
+    return offset + length;
+}
+
+static int renderedCaretOffset(const std::string& text, int pixelX) {
+    if (text.empty() || pixelX <= 0) return 0;
+    const int target = pixelX;
+    int prev=0;
+    size_t prevByte=0;
+    size_t i=0;
+    while (i < text.size()) {
+        const size_t next = renderedUtf8SkipOne(text, i);
+        const int w=gfx::fontTextWidth(text.substr(0,next),1);
+        if (w >= target) {
+            return ((target - prev) < (w - target)) ? (int)prevByte : (int)next;
+        }
+        prev=w;
+        prevByte=next;
+        i=next;
+    }
+    return (int)text.size();
+}
+
+
+// Source-mapped version of gfx::wrapText. Rendered bytes are mapped back to
+// original UTF-8 byte offsets so rendered taps + rendered caret share layout.
+struct RenderedTextLine {
+    std::string text;
+    std::vector<size_t> sourceMap;   // rendered byte boundary -> original byte
+};
+
+static void renderedAppendContiguous(std::string& line, std::vector<size_t>& map,
+                                     const std::string& rendered, size_t sourceStart) {
+    if (rendered.empty()) return;
+    const size_t outputStart = line.size();
+    if (outputStart == 0) map.assign(1, sourceStart);
+    line += rendered;
+    for (size_t k=1; k<=rendered.size(); ++k) map.push_back(sourceStart + k);
+}
+
+static void renderedAppendSpaceWord(std::string& line, std::vector<size_t>& map,
+                                    const std::string& word, size_t wordSource) {
+    line += ' ';
+    map.push_back(wordSource);   // rendered boundary after inserted space
+    renderedAppendContiguous(line, map, word, wordSource);
+}
+
+static std::vector<RenderedTextLine> renderedMultilineLayout(const std::string& text, int maxWidth, int scale=1) {
+    std::vector<RenderedTextLine> lines;
+    maxWidth = std::max(1, maxWidth);
+    scale = std::max(1, scale);
+    std::string line;
+    std::vector<size_t> map;
+
+    auto flushLine = [&]() {
+        if (line.empty()) return;
+        RenderedTextLine out; out.text.swap(line); out.sourceMap.swap(map); lines.push_back(std::move(out));
+        line.clear(); map.clear();
+    };
+    auto appendContiguousFresh = [&](const std::string& rendered, size_t sourceStart) {
+        renderedAppendContiguous(line,map,rendered,sourceStart);   // called only when line empty
+        flushLine();
+    };
+    auto flushParagraph = [&](const std::string& paragraph, size_t paragraphSourceStart) {
+        size_t wordScan=0;
+        for (const std::string& word : gfx::split(paragraph, ' ')) {
+            if (word.empty()) continue;
+            size_t wordStart=paragraph.find(word,wordScan);
+            if (wordStart==std::string::npos) wordStart=wordScan;
+            size_t wordEnd=wordStart + word.size(); wordScan=wordEnd;
+            const size_t wordSource=paragraphSourceStart + wordStart;
+
+            if (gfx::fontTextWidth(word,scale) > maxWidth) {
+                if (!line.empty()) flushLine();
+                std::string remaining=word;
+                size_t remainingSource=wordSource;
+                while (!remaining.empty()) {
+                    std::string piece=gfx::utf8PrefixByWidth(remaining,maxWidth,scale);
+                    if (piece.empty()) piece=gfx::utf8TakeChars(remaining,1);
+                    appendContiguousFresh(piece,remainingSource);
+                    remainingSource += piece.size();
+                    remaining=remaining.substr(piece.size());
+                }
+                continue;
+            }
+            if (line.empty()) { renderedAppendContiguous(line,map,word,wordSource); continue; }
+            const std::string candidate=line + " " + word;
+            if (gfx::fontTextWidth(candidate,scale) > maxWidth) {
+                flushLine(); renderedAppendContiguous(line,map,word,wordSource); continue;
+            }
+            renderedAppendSpaceWord(line,map,word,wordSource);
+        }
+        flushLine();
+    };
+
+    size_t offset=0;
+    while (offset <= text.size()) {
+        const size_t newline=text.find('\n',offset);
+        if (newline==std::string::npos) {
+            flushParagraph(text.substr(offset),offset); break;
+        }
+        flushParagraph(text.substr(offset,newline-offset),offset); offset=newline+1;
+    }
+    return lines;
+}
+
+[[maybe_unused]] static bool renderedMultilineMatch(const std::vector<RenderedTextLine>& lines,
+                                   const std::vector<std::string>& expected) {
+    if(lines.size()!=expected.size()) return false;
+    for(size_t i=0;i<lines.size();++i) if(lines[i].text!=expected[i]) return false;
+    return true;
+}
+
+struct RenderedMultilineCaret { size_t line=0; int x=0; size_t sourceByte=0; bool found=false; };
+
+static RenderedMultilineCaret renderedMultilineCaretFromSource(const std::string& text,int maxWidth,size_t sourceByte,int scale=1) {
+    RenderedMultilineCaret out;
+    if(sourceByte>text.size()) sourceByte=text.size();
+    const auto lines=renderedMultilineLayout(text,maxWidth,scale);
+    for(size_t li=0;li<lines.size();++li) {
+        const auto& line=lines[li];
+        const size_t n=line.text.size();
+        size_t renderedByte=0;
+        while(renderedByte<=n) {
+            if(renderedByte<line.sourceMap.size() && line.sourceMap[renderedByte]==sourceByte) {
+                out.line=li; out.x=gfx::fontTextWidth(line.text.substr(0,renderedByte),scale);
+                out.sourceByte=sourceByte; out.found=true; return out;
+            }
+            if(renderedByte==n) break;
+            renderedByte=renderedUtf8SkipOne(line.text,renderedByte);
+        }
+    }
+    if(!lines.empty()) { out.line=lines.size()-1; out.x=gfx::fontTextWidth(lines.back().text,scale); }
+    out.sourceByte=sourceByte; return out;
+}
+
+static int renderedMultilineCaretFromPoint(const std::string& text,int maxWidth,int px,int py,int lineH,int scale=1) {
+    if(text.empty()) return 0;
+    const auto lines=renderedMultilineLayout(text,maxWidth,scale);
+    if(lines.empty()) return 0;
+    if(lineH<=0) lineH=gfx::kGlyphH + 3;
+    size_t li=0;
+    if(py>0) li=(size_t)(py/lineH);
+    if(li>=lines.size()) li=lines.size()-1;
+    const auto& line=lines[li];
+    int renderedPx=px; if(renderedPx<0) renderedPx=0; if(renderedPx>maxWidth) renderedPx=maxWidth;
+    size_t renderedByte=(size_t)renderedCaretOffset(line.text,renderedPx);   // scale=1 rendered fields
+    if(renderedByte>line.text.size()) renderedByte=line.text.size();
+    size_t sourceByte=line.sourceMap.size() > renderedByte ? line.sourceMap[renderedByte] : line.text.size();
+    return renderedUtf8ToUtf16Offset(text,sourceByte);
+}
+
 inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, int depth) {
     if (!n.visible || n.rect.empty()) return;
     // Smooth stylesheet transforms. Keep `n.rect` stable; hit-testing applies
@@ -4900,8 +5096,15 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
             if (n.multiline) {
                 // Nilai panjang/berbaris dibungkus, tidak dipotong dengan "...".
                 const std::string shown = n.value.empty() ? std::string("(empty)") : n.value;
-                c.textWrapped({r.x + 8, r.y + 16, r.w - 16, r.h - 20}, shown,
-                              n.value.empty() ? th.onSurfaceMuted : th.onSurface);
+                Rect tr{r.x + 8, r.y + 16, r.w - 16, r.h - 20};
+                const auto lines = renderedMultilineLayout(shown, tr.w, 1);
+                const int lineH = gfx::kGlyphH + 3;
+                const gfx::Color ink = n.value.empty() ? th.onSurfaceMuted : th.onSurface;
+                for (size_t i=0; i<lines.size(); ++i) {
+                    const int lineY = tr.y + (int)i * lineH;
+                    if (lineY >= tr.bottom()) break;
+                    c.text(tr.x, lineY, lines[i].text, ink, 1);
+                }
             } else {
                 // Single-line value: if too long, scroll horizontally to keep
                 // caret + edited middle/front in view instead of only showing
@@ -4913,8 +5116,9 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
                     int innerW = std::max(1, r.w - 16);
                     int fullW = c.textWidth(shown,1);
                     int sel = g_nativeSelStart.load(std::memory_order_relaxed);
-                    int len=(int)n.value.size(); if(sel<0){sel=0;} if(sel>len){sel=len;}
-                    int caretW = c.textWidth(n.value.substr(0,(size_t)sel),1);
+                    int len=renderedUtf16Len(n.value); if(sel<0){sel=0;} if(sel>len){sel=len;}
+                    size_t selByte = renderedUtf8FromUtf16Offset(n.value, sel);
+                    int caretW = c.textWidth(n.value.substr(0,selByte),1);
                     int scrollX = fullW > innerW ? std::max(0, std::min(fullW - innerW, caretW - innerW + 8)) : 0;
                     c.text(r.x + 8 - scrollX, r.y + 16, shown, th.onSurface);
                 }
@@ -4925,23 +5129,29 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
                 const int cy = r.y + 16 + (r.h - 18 - gfx::kGlyphH) / 2;
                 int cx;
                 if (n.multiline) {
-                    // Anchor ke原点 textWrapped (r.y+16), bukan ke tengah field,
-                    // kalau tidak kursor baris terakhir jatuh di luar field.
+                    // Rendered multiline kursor uses same source-mapped layout
+                    // + Android UTF-16 `selStart`, not artificial last-line.
                     const std::string shown = n.value.empty() ? "(empty)" : n.value;
-                    const auto lines = gfx::wrapText(shown, r.w - 16, 1);
                     const int lineH = gfx::kGlyphH + 3;
-                    const size_t last = lines.empty() ? 0 : lines.size() - 1;
-                    cx = r.x + 8 + c.textWidth(lines.empty() ? "" : lines[last], 1);
-                    c.fill({cx, r.y + 16 + (int)last * lineH, 2, gfx::kGlyphH - 2}, th.primary);
+                    int len = renderedUtf16Len(shown);
+                    int sel = g_nativeSelStart.load(std::memory_order_relaxed);
+                    if (sel < 0) { sel = 0; } if (sel > len) { sel = len; }
+                    size_t sourceByte = renderedUtf8FromUtf16Offset(shown, sel);
+                    if (n.value.empty()) sourceByte=0;
+                    const auto caret = renderedMultilineCaretFromSource(shown, r.w - 16, sourceByte, 1);
+                    cx = r.x + 8 + caret.x;
+                    const int cyMulti = r.y + 16 + (int)caret.line * lineH;
+                    c.fill({cx, cyMulti, 2, gfx::kGlyphH - 2}, th.primary);
                 } else {
                     // Rendered caret follows actual Android `EditText`
                     // `getSelectionStart`, not artificial always-at-end.
                     const std::string shown = n.value;   // `(empty)` placeholder isn't real value
-                    int len = (int)shown.size();
+                    int len = renderedUtf16Len(shown);
                     int sel = g_nativeSelStart.load(std::memory_order_relaxed);
                     if (sel < 0) { sel = 0; }
                     if (sel > len) { sel = len; }
-                    const std::string prefix = shown.substr(0, (size_t)sel);
+                    size_t selByte = renderedUtf8FromUtf16Offset(shown, sel);
+                    const std::string prefix = shown.substr(0, selByte);
                     int caretW = c.textWidth(prefix, 1);
                     int innerW = std::max(1, r.w - 16);
                     int fullW = c.textWidth(shown,1);
@@ -6081,6 +6291,7 @@ bool openArrayElementEditor(AppState& a, uint32_t ownerIdx, size_t elementIndex)
 
 // Validate + apply the text in the value editor.
 void commitValue(AppState& a) {
+    drainNativeText(a);   // latest keystroke must not be lost before validation
     nbt::Node tmp;
     std::string msg;
     if (!nbt::parseScalar(a.valueText, a.valueType, tmp, msg)) {
@@ -6160,6 +6371,7 @@ uint32_t treeTarget(AppState& a) {
 
 // Create a new child inside the selected container (or its parent).
 void commitAdd(AppState& a) {
+    drainNativeText(a);   // apply final Android IME event before reading addName
     uint32_t cur = a.ed.addTargetSet ? a.ed.addTarget : treeTarget(a);
     if (cur >= a.ed.doc.arena.size()) cur = treeTarget(a);
     a.ed.addTargetSet = false;
@@ -6234,6 +6446,7 @@ void commitAdd(AppState& a) {
 
 // Validate + apply a rename (compounds only, unique key).
 bool commitRename(AppState& a) {   // true only on success; keep editing on failure
+    drainNativeText(a);   // final IME event belongs to renameName, not old name
     std::string err;
     std::string name = gfx::trim(a.renameName);
     if (name.empty()) {
@@ -7509,8 +7722,11 @@ inline void handleAction(AppState& a, int act) {
                     else closeDialog(a);
                     break;
                 }
-                if (a.renameOpen && ok) commitRename(a);
-                else if (a.renameOpen) { closeDialog(a); break; }
+                if (a.renameOpen) {
+                    if (ok) { if (!commitRename(a)) break; }
+                    else { closeDialog(a); break; }
+                    break;   // commitRename already closes + disarms IME only on success
+                }
                 if (a.pendingEdit && ok) {
                     // confirmed: open the selected world
                     a.pendingEdit = false;
@@ -8610,19 +8826,9 @@ static void crashHandler(int sig) {
 // drawn in the previous frame (ui::hitTest walks it in z-order), so no visible
 // button is unreachable. Drags inside a scroll container scroll instead of
 // tapping; holding still past the long-press limit fires actionLong.
-static int renderedCaretOffset(const std::string& text, int pixelX) {
-    if (text.empty() || pixelX <= 0) return 0;
-    int len=(int)text.size();
-    int target = pixelX;
-    int prev=0;
-    for (int i=1;i<=len;++i) {
-        int w=gfx::fontTextWidth(text.substr(0,(size_t)i),1);
-        if (w >= target) { return ((target - prev) < (w - target)) ? i - 1 : i; }
-        prev=w;
-    }
-    return len;   // rendered truncation: caller clamps to visible width
-}
-
+// Android EditText selections count UTF-16 code units, while rendered UTF-8
+// painting scans byte boundaries. Never call substr() at a byte that splits a
+// code point. Invalid UTF-8 is consumed one byte at a time, matching renderer.
 static void dispatchTouch(AppState& a) {
     std::vector<PendingEvent> evs;
     {
@@ -8822,28 +9028,36 @@ static void dispatchTouch(AppState& a) {
         LOGI("native touch up (%d,%d) hit action=%d index=%d long=%d",
              ex, ey, hit->action, hit->index, longPress ? 1 : 0);
         // Rendered field tap positions cursor in value (not always full
-        // selection/end). Coordinates are in app design units; field text is
-        // inset 8px; currently single-line fields. Full UTF-8 scrolling TODO.
-        bool wantCaret = hit->action == A_KEY_OPEN && hit->kind == ui::Kind::Field && !hit->multiline;
+        // selection/end), single-line + source-mapped wrapped multiline.
+        bool wantCaret = hit->action == A_KEY_OPEN && hit->kind == ui::Kind::Field;
         int caret = 0;
         if (wantCaret) {
             Rect hr = ui::transformedRect(*hit);
-            int px = ex - (hr.x + 8); if (px < 0) px = 0;
-            int innerW = std::max(1, hr.w - 16); if (px > innerW) px = innerW;
-            int fullW = gfx::fontTextWidth(hit->value,1);
-            // match rendered horizontal `scrollX` for long values
-            int len=(int)hit->value.size(); int oldSel=g_nativeSelStart.load(std::memory_order_relaxed);
-            if(oldSel<0){oldSel=0;} if(oldSel>len){oldSel=len;}
-            int oldCaretW = gfx::fontTextWidth(hit->value.substr(0,(size_t)oldSel),1);
-            int scrollX = fullW > innerW ? std::max(0, std::min(fullW - innerW, oldCaretW - innerW + 8)) : 0;
-            int absolutePx = px + scrollX; if (absolutePx > fullW) absolutePx = fullW;
-            caret = renderedCaretOffset(hit->value, absolutePx);
+            const int innerW = std::max(1, hr.w - 16);
+            if (hit->multiline) {
+                int px = ex - (hr.x + 8);
+                int py = ey - (hr.y + 16);
+                const int lineH = gfx::kGlyphH + 3;
+                if (hit->value.empty()) caret=0;
+                else caret=renderedMultilineCaretFromPoint(hit->value,innerW,px,py,lineH,1);
+            } else {
+                int px = ex - (hr.x + 8); if (px < 0) px = 0;
+                if (px > innerW) px = innerW;
+                int fullW = gfx::fontTextWidth(hit->value,1);
+                // match rendered horizontal `scrollX` for long values
+                int len=renderedUtf16Len(hit->value); int oldSel=g_nativeSelStart.load(std::memory_order_relaxed);
+                if(oldSel<0){oldSel=0;} if(oldSel>len){oldSel=len;}
+                size_t oldSelByte = renderedUtf8FromUtf16Offset(hit->value, oldSel);
+                int oldCaretW = gfx::fontTextWidth(hit->value.substr(0,oldSelByte),1);
+                int scrollX = fullW > innerW ? std::max(0, std::min(fullW - innerW, oldCaretW - innerW + 8)) : 0;
+                int absolutePx = px + scrollX; if (absolutePx > fullW) absolutePx = fullW;
+                size_t renderedByte = (size_t)renderedCaretOffset(hit->value, absolutePx);
+                caret = renderedUtf8ToUtf16Offset(hit->value, renderedByte);
+            }
         }
         dispatchHit(a, *hit, longPress);
         if (hit->action == A_KEY_OPEN) {
             if (wantCaret) setNativeSelection(caret, caret);
-            // `beginNativeTextInput` in dispatchHit called `setSelection(0,len)`
-            // on first focus; app rendered tap must then place at pressed pos.
         }
     }
 }
@@ -12552,6 +12766,122 @@ static ui::Node buildKeypadResult(AppState& a) {
               " light=" + std::to_string(lightOv ? 1 : 0) +
               " dark=" + std::to_string(darkOv ? 1 : 0) +
               " sample=" + std::to_string(sampleOk ? 1 : 0));
+    }
+
+    // Value editing regression: a failed rename through rendered A_DIALOG_POS
+    // must not close the dialog or discard in-progress name/cursor state.
+    {
+        AppState s = makeState(360, 780);
+        s.screen = S_TREE;
+        s.ed = EditorState{};
+        s.ed.doc = newRootCompound();
+        s.ed.pathIdx = {s.ed.doc.root};
+        uint32_t child = (uint32_t)s.ed.doc.arena.size();
+        nbt::Node n; n.type = nbt::Type::String; n.name = "Original"; n.s="value";
+        s.ed.doc.arena.push_back(std::move(n));
+        s.ed.doc.arena[s.ed.doc.root].kids.push_back(child);
+
+        s.dialog.open = true;
+        s.dialog.pos = "RENAME"; s.dialog.neg = "CANCEL";
+        s.renameOpen = true; s.renameIdx = child; s.renameName.clear();
+        s.keypadOpen = true; s.keypadTarget = "renameName";
+        s.addError.clear();
+        const size_t undoBefore = s.ed.undoStack.size();
+        const size_t redoBefore = s.ed.redoStack.size();
+        handleAction(s, A_DIALOG_POS);   // rendered positive button
+
+        check(s.dialog.open && s.renameOpen && s.keypadOpen &&
+              s.keypadTarget == "renameName" && s.renameName.empty() &&
+              s.ed.doc.arena[child].name == "Original" && !s.addError.empty() &&
+              s.ed.undoStack.size() == undoBefore && s.ed.redoStack.size() == redoBefore,
+              "M70 failed rename keeps rendered dialog + original tag + history",
+              "dialog=" + std::to_string(s.dialog.open?1:0) +
+              " rename=" + std::to_string(s.renameOpen?1:0) +
+              " name=" + s.ed.doc.arena[child].name +
+              " err=" + s.addError);
+    }
+
+    // Rendered UTF-8 scan offsets and Android UTF-16 selection offsets differ.
+    // Letters incl. Latin-1, digits, middle/front insertion must not split bytes.
+    {
+        const std::string v = "a\xC3\xA9" "12";   // a é 1 2
+        const int caretAfterE = gfx::fontTextWidth("a\xC3\xA9",1);
+        int renderedByte = app::renderedCaretOffset(v, caretAfterE);
+        int androidOffset = app::renderedUtf8ToUtf16Offset(v, (size_t)renderedByte);
+        bool roundTrip = app::renderedUtf8FromUtf16Offset(v, androidOffset) == (size_t)renderedByte;
+        check(renderedByte == 3 && androidOffset == 2 && roundTrip &&
+              app::renderedUtf16Len(v) == 4 && app::renderedUtf8FromUtf16Offset(v,1) == 1 &&
+              app::renderedUtf8FromUtf16Offset(v,2) == 3,
+              "M71 rendered UTF-8 + Android UTF-16 caret offsets stay synchronized",
+              "renderedByte=" + std::to_string(renderedByte) +
+              " androidOffset=" + std::to_string(androidOffset));
+    }
+
+    // Source-mapped rendered wrapping must be byte-for-byte identical to
+    // gfx::wrapText; rendered tap + kursor then share original source offsets.
+    {
+        const std::vector<std::string> cases = {
+            "baris satu\nbaris dua yang cukup panjang untuk dibungkus",
+            "a  b   c\n\nnext", "averyveryverylongword indeed", "a\xC3\xA9" "1 two\nthree"
+        };
+        bool layoutsMatch=true;
+        for(const std::string& text : cases) {
+            for(int width : {30,60,90}) {
+                if(!renderedMultilineMatch(renderedMultilineLayout(text,width,1),
+                                           gfx::wrapText(text,width,1))) layoutsMatch=false;
+            }
+        }
+        const std::string two="abc123 def456";
+        const int width=gfx::fontTextWidth("abc123",1)+1;
+        const auto lines=renderedMultilineLayout(two,width,1);
+        const int lineH=gfx::kGlyphH + 3;
+        bool sourceMapOk = lines.size()==2 &&
+              renderedMultilineCaretFromSource(two,width,1,1).line==0 &&
+              renderedMultilineCaretFromSource(two,width,4,1).line==0 &&
+              renderedMultilineCaretFromSource(two,width,7,1).line==1 &&
+              renderedMultilineCaretFromPoint(two,width,0,0,lineH,1)==0 &&
+              renderedMultilineCaretFromPoint(two,width,gfx::fontTextWidth("a",1),0,lineH,1)==1 &&
+              renderedMultilineCaretFromPoint(two,width,0,lineH,lineH,1)==7;
+        check(layoutsMatch && sourceMapOk, "M72 rendered multiline source-mapped wrapping + caret",
+              "layouts=" + std::to_string(layoutsMatch?1:0) +
+              " source=" + std::to_string(sourceMapOk?1:0) +
+              " lines=" + std::to_string(lines.size()));
+    }
+
+    // Pending Android `onNativeTextChanged` events must be flushed at every
+    // value/add/rename commit boundary, including final keystroke events.
+    {
+        // value
+        AppState v=makeState(360,780); v.screen=S_TREE; v.ed=EditorState{};
+        v.ed.doc=newRootCompound(); v.ed.pathIdx={v.ed.doc.root};
+        uint32_t vi=(uint32_t)v.ed.doc.arena.size(); nbt::Node vn; vn.type=nbt::Type::Int; vn.name="num"; vn.i=7;
+        v.ed.doc.arena.push_back(std::move(vn)); v.ed.doc.arena[v.ed.doc.root].kids.push_back(vi);
+        v.valueOpen=true; v.keypadOpen=true; v.keypadTarget="value"; v.valueIdx=vi;
+        v.valueType=nbt::Type::Int; v.valueText="7";
+        app::g_pendingText.push_back("1234"); app::commitValue(v);
+        check(v.ed.doc.arena[vi].i==1234 && app::g_pendingText.empty(),
+              "M73 final pending IME event before value commit", std::to_string(v.ed.doc.arena[vi].i));
+
+        // add
+        AppState a=makeState(360,780); a.screen=S_TREE; a.ed=EditorState{};
+        a.ed.doc=newRootCompound(); a.ed.pathIdx={a.ed.doc.root};
+        a.addOpen=true; a.keypadOpen=true; a.keypadTarget="addName"; a.addName="old";
+        a.valueTypeToAdd=nbt::Type::String; a.addListMode=0;
+        app::g_pendingText.push_back("Added123"); app::commitAdd(a);
+        bool added=false;
+        for(uint32_t k : a.ed.doc.arena[a.ed.doc.root].kids)
+            if(a.ed.doc.arena[k].name=="Added123" && a.ed.doc.arena[k].type==nbt::Type::String) added=true;
+        check(added && app::g_pendingText.empty(), "M73 final pending IME event before add commit");
+
+        // rename
+        AppState r=makeState(360,780); r.screen=S_TREE; r.ed=EditorState{};
+        r.ed.doc=newRootCompound(); r.ed.pathIdx={r.ed.doc.root};
+        uint32_t ri=(uint32_t)r.ed.doc.arena.size(); nbt::Node rn; rn.type=nbt::Type::String; rn.name="Original";
+        r.ed.doc.arena.push_back(std::move(rn)); r.ed.doc.arena[r.ed.doc.root].kids.push_back(ri);
+        r.renameOpen=true; r.keypadOpen=true; r.keypadTarget="renameName"; r.renameIdx=ri; r.renameName="Original";
+        app::g_pendingText.push_back("Renamed123"); bool renameOk=app::commitRename(r);
+        check(renameOk && r.ed.doc.arena[ri].name=="Renamed123" && app::g_pendingText.empty(),
+              "M73 final pending IME event before rename commit", r.ed.doc.arena[ri].name);
     }
 
     // M69c: CSS-lite naming aliases + @keyframes + keyframe selectors.
