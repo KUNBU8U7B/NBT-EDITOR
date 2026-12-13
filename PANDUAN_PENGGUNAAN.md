@@ -135,7 +135,7 @@ Editor hierarkis satu tampilan (tidak berpindah halaman saat membuka cabang).
 | **Search keys** | Mencari kunci NBT di seluruh dokumen; tombol **Find** dan **X** |
 | **Add tag** | Menambah tag (12+ tipe: Byte, Short, Int, Long, Float, Double, Byte[], Int[], Long[], String, List, Compound, Array) |
 | **Paste tag** | Muncul setelah ada tag yang disalin; hanya bisa ke Compound |
-| **Save** | Menyimpan ke path saat ini, atau `/sdcard/Download/untitled.dat` untuk dokumen baru |
+| **Save** | Menyimpan ke path saat ini; untuk dokumen baru membuka **Save as…** transactional, bukan menulis diam-diam ke Download |
 | **Save as…** | Memilih folder/file tujuan lewat browser internal |
 | **Go to root** | Fokus ke akar dokumen |
 | **Help & About** | Bantuan |
@@ -151,17 +151,21 @@ Tekan lama sebuah baris → dialog **Tag options**:
 | **Expand / Collapse** | Buka/tutup cabang |
 | **Rename** | Dialog **Rename** dengan field "New name" + keyboard perangkat (hanya untuk tag di dalam Compound) |
 | **Copy** | Menyalin tag ke clipboard internal |
+| **Paste here** | Muncul setelah ada tag disalin **dan** baris yang ditekan adalah Compound; menempel tepat ke Compound itu |
 | **Remove** | Konfirmasi hapus tag |
 
 Catatan:
 - **Paste** hanya berlaku untuk Compound. Jika node terpilih adalah List, aplikasi menampilkan
   pesan "Paste works into compounds".
+- **Paste here** tidak mengubah tap biasa: tap tetap expand/collapse atau membuka editor nilai.
+  Carinya lewat **long-press → Paste here**.
 - Nama tag harus unik di dalam Compound; aplikasi menolak duplikat dengan pesan jelas.
 
 ### 5.5 Tombol BACK
-- Jika ada perubahan belum disimpan, muncul konfirmasi **Close NBT Editor**:
-  - **YES** = buang perubahan dan kembali.
-  - **NO** = tetap di editor.
+- Jika ada perubahan belum disimpan (atau sedang mengedit nilai/nama), muncul **Unsaved changes**:
+  - **Save** = commit nilai/nama yang sedang diedit, simpan dokumen, lalu lanjut.
+  - **Discard** = buang perubahan secara eksplisit lalu lanjut.
+  - **Cancel** = kembali ke editor dengan nilai, kursor, keyboard, dan dialog semula.
 - Jika tidak ada perubahan, BACK langsung kembali ke layar sebelumnya.
 
 ---

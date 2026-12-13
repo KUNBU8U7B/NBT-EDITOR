@@ -2382,7 +2382,7 @@ enum Act {
     A_NAV_BIOMEDATA, A_NAV_PORTALS, A_NAV_ENTITIES, A_NAV_CUSTOM,
     A_MAP_TAP, A_MAP_SELECT, A_MAP_ENTITIES, A_ENTITY_PICK, A_PLAYER_PICK,
     A_CUSTOM_KEY_OK, A_FLAT_APPLY, A_HOME, A_HOME_CONFIRM, A_BACK,
-    A_DOC_SAVE, A_DOC_DISCARD, A_DOC_CANCEL,
+    A_DOC_SAVE, A_DOC_DISCARD, A_DOC_CANCEL, A_TREE_PASTE_HERE,
 };
 
 // SAF (device file manager) modes. Mirror FilePickerActivity.MODE_* in Java.
@@ -2438,6 +2438,9 @@ struct EditorState {
     // clipboard
     bool hasClip = false;
     uint32_t clipIdx = 0;
+    // "Paste here" target from long-press; not the generic selected-row target
+    bool pasteTargetSet = false;
+    uint32_t pasteTarget = 0;
     // undo (command log: full document snapshots are too heavy; store inverse ops)
     struct UndoEntry {
         std::string label;
@@ -3290,6 +3293,8 @@ void sanitizeEditorIndices(AppState& a) {
     a.breadcrumbPath.clear();
     a.ed.selected = -1;
     a.ed.clipIdx = n ? std::min(a.ed.clipIdx, (uint32_t)(n - 1)) : 0;
+    a.ed.pasteTargetSet = false;   // stale long-press target must never be replayed
+    a.ed.pasteTarget = 0;
     a.valueIdx = n ? std::min(a.valueIdx, (uint32_t)(n - 1)) : 0;
     a.renameIdx = n ? std::min(a.renameIdx, (uint32_t)(n - 1)) : 0;
     a.ed.addTarget = n ? std::min(a.ed.addTarget, (uint32_t)(n - 1)) : 0;
@@ -6446,6 +6451,37 @@ uint32_t treeTarget(AppState& a) {
     return a.ed.doc.root;
 }
 
+// Shared paste implementation used by the overflow "Paste tag" action and the
+// long-press "Paste here" action. `cur` is the explicit destination compound.
+bool pasteTagInto(AppState& a, uint32_t cur) {
+    if (!a.ed.hasClip || a.ed.clipIdx >= a.ed.doc.arena.size()) {
+        pushToast(a, "Nothing to paste", a.theme.error);
+        return false;
+    }
+    if (cur >= a.ed.doc.arena.size() || a.ed.doc.arena[cur].type != nbt::Type::Compound) {
+        pushToast(a, "Paste works into compounds", a.theme.error);
+        return false;
+    }
+    const nbt::Node& source = a.ed.doc.arena[a.ed.clipIdx];
+    if (source.name.empty()) {
+        pushToast(a, nbt::msgUnnamedTag(), a.theme.error);
+        return false;
+    }
+    for (uint32_t child : a.ed.doc.arena[cur].kids) {
+        if (child < a.ed.doc.arena.size() &&
+            a.ed.doc.arena[child].name == source.name) {
+            pushToast(a, nbt::msgDuplicateName(), a.theme.error);
+            return false;
+        }
+    }
+    snapshotUndo(a, "paste tag");
+    uint32_t copy = cloneNode(a, a.ed.clipIdx);   // deep clone; may reallocate arena
+    a.ed.doc.arena[cur].kids.push_back(copy);
+    commit(a);
+    pushToast(a, "Tag pasted", a.theme.primary);
+    return true;
+}
+
 // Create a new child inside the selected container (or its parent).
 void commitAdd(AppState& a) {
     drainNativeText(a);   // apply final Android IME event before reading addName
@@ -7401,6 +7437,10 @@ inline void handleAction(AppState& a, int act) {
                 if (entry.parent < a.ed.doc.arena.size() &&
                     a.ed.doc.arena[entry.parent].type == nbt::Type::Compound)
                     options.push_back("Rename");
+                // Paste here is explicit: only a Compound can receive a tag.
+                if (a.ed.hasClip && entry.nodeIndex < a.ed.doc.arena.size() &&
+                    n.type == nbt::Type::Compound)
+                    options.push_back("Paste here");
                 options.push_back("Copy");
                 if (removable) options.push_back("Remove");
                 optionType = nbt::typeName(n.type);
@@ -7455,6 +7495,10 @@ inline void handleAction(AppState& a, int act) {
                 a.ed.clipIdx = entry.nodeIndex;
                 a.ed.hasClip = true;
                 pushToast(a, "Tag copied", a.theme.primary);
+            } else if (choice == "Paste here" && entry.kind == TreeEntryKind::Node) {
+                a.ed.pasteTarget = entry.nodeIndex;
+                a.ed.pasteTargetSet = true;
+                handleAction(a, A_TREE_PASTE_HERE);
             } else if (choice == "Remove") {
                 openDeleteConfirmation(a, entry);
             }
@@ -7626,40 +7670,16 @@ inline void handleAction(AppState& a, int act) {
             openDeleteConfirmation(a, entries[a.ed.selected]);
             break; }
         case A_TREE_PASTE:
-            if (!a.ed.hasClip) {
-                pushToast(a, "Nothing to paste", a.theme.error);
-                break;
-            }
-            if (a.ed.pathIdx.empty() || a.ed.clipIdx >= a.ed.doc.arena.size()) {
-                pushToast(a, "Nothing to paste", a.theme.error);
-                break;
-            }
-            {
-                uint32_t cur = treeTarget(a);
-                if (cur >= a.ed.doc.arena.size() ||
-                    a.ed.doc.arena[cur].type != nbt::Type::Compound) {
-                    pushToast(a, "Paste works into compounds", a.theme.error);
-                    break;
-                }
-                const nbt::Node& source = a.ed.doc.arena[a.ed.clipIdx];
-                if (source.name.empty()) {
-                    pushToast(a, nbt::msgUnnamedTag(), a.theme.error);
-                    break;
-                }
-                bool duplicate = false;
-                for (uint32_t child : a.ed.doc.arena[cur].kids)
-                    if (a.ed.doc.arena[child].name == source.name) duplicate = true;
-                if (duplicate) {
-                    pushToast(a, nbt::msgDuplicateName(), a.theme.error);
-                    break;
-                }
-                snapshotUndo(a, "paste tag");
-                uint32_t copy = cloneNode(a, a.ed.clipIdx);
-                a.ed.doc.arena[cur].kids.push_back(copy);
-                commit(a);
-                pushToast(a, "Tag pasted", a.theme.primary);
-            }
+            pasteTagInto(a, treeTarget(a));
             break;
+        case A_TREE_PASTE_HERE: {
+            // Explicit target captured by long-press "Paste here"; never reuse
+            // the generic row target after the option dialog replaced `selected`.
+            uint32_t cur = a.ed.pasteTargetSet ? a.ed.pasteTarget : treeTarget(a);
+            a.ed.pasteTargetSet = false;
+            a.ed.pasteTarget = 0;
+            pasteTagInto(a, cur);
+            break; }
         case A_TREE_UNDO:
             if (!a.ed.undoStack.empty()) {
                 EditorState::UndoEntry current;
@@ -11478,6 +11498,74 @@ static ui::Node buildKeypadResult(AppState& a) {
               " undo=" + std::to_string(undone ? 1 : 0) +
               " redo=" + std::to_string(redone ? 1 : 0) +
               " empty=" + std::to_string(emptyRejected ? 1 : 0));
+    }
+
+    // M80: long-press "Paste here" pastes into the pressed Compound, without
+    // changing the normal tap behaviour or the generic overflow target.
+    {
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.pathIdx={s.ed.doc.root};
+        uint32_t source=(uint32_t)s.ed.doc.arena.size();
+        { nbt::Node n; n.type=nbt::Type::String; n.name="Payload"; n.s="copied";
+          s.ed.doc.arena.push_back(std::move(n)); }
+        s.ed.doc.arena[s.ed.doc.root].kids.push_back(source);
+        uint32_t target=(uint32_t)s.ed.doc.arena.size();
+        { nbt::Node n; n.type=nbt::Type::Compound; n.name="Target";
+          s.ed.doc.arena.push_back(std::move(n)); }
+        s.ed.doc.arena[s.ed.doc.root].kids.push_back(target);
+        uint32_t scalar=(uint32_t)s.ed.doc.arena.size();
+        { nbt::Node n; n.type=nbt::Type::Int; n.name="Number"; n.i=7;
+          s.ed.doc.arena.push_back(std::move(n)); }
+        s.ed.doc.arena[s.ed.doc.root].kids.push_back(scalar);
+        s.ed.clipIdx=source; s.ed.hasClip=true;
+
+        auto findRow=[&](uint32_t idx)->int {
+            auto entries=visibleTreeItems(s);
+            for(int i=0;i<(int)entries.size();++i)
+                if(entries[i].kind==TreeEntryKind::Node && entries[i].nodeIndex==idx) return i;
+            return -1;
+        };
+        int targetRow=findRow(target);
+        s.ed.selected=targetRow;
+        handleAction(s,A_TREE_LONG);
+        int optionIdx=-1;
+        for(size_t i=0;i<s.tagOptionList.size();++i)
+            if(s.tagOptionList[i]=="Paste here") optionIdx=(int)i;
+        bool offered=optionIdx>=0;
+        s.ed.selected=optionIdx;
+        handleAction(s,A_TAG_OPTION);
+        bool pasted=false;
+        if(target<s.ed.doc.arena.size() && s.ed.doc.arena[target].kids.size()==1) {
+            uint32_t child=s.ed.doc.arena[target].kids.front();
+            pasted=child<s.ed.doc.arena.size() &&
+                   s.ed.doc.arena[child].name=="Payload" &&
+                   s.ed.doc.arena[child].type==nbt::Type::String &&
+                   s.ed.doc.arena[child].s=="copied";
+        }
+        bool sourceKept=source<s.ed.doc.arena.size() &&
+                         s.ed.doc.arena[source].name=="Payload" &&
+                         s.ed.doc.arena.size()==5;
+
+        // No clipboard: no option; scalar target: no option.
+        AppState n=makeState(360,780); n.screen=S_TREE; n.ed=EditorState{};
+        n.ed.doc=newRootCompound(); n.ed.pathIdx={n.ed.doc.root};
+        uint32_t sIdx=(uint32_t)n.ed.doc.arena.size();
+        { nbt::Node x; x.type=nbt::Type::Int; x.name="N"; x.i=1; n.ed.doc.arena.push_back(std::move(x)); }
+        n.ed.doc.arena[n.ed.doc.root].kids.push_back(sIdx);
+        n.ed.selected=0; handleAction(n,A_TREE_LONG);
+        bool noClipNoOption=std::find(n.tagOptionList.begin(),n.tagOptionList.end(),"Paste here")==n.tagOptionList.end();
+        n.ed.hasClip=true; n.ed.clipIdx=sIdx; n.ed.selected=0; handleAction(n,A_TREE_LONG);
+        bool scalarNoOption=std::find(n.tagOptionList.begin(),n.tagOptionList.end(),"Paste here")==n.tagOptionList.end();
+
+        check(offered && pasted && sourceKept && s.ed.dirty && !s.ed.pasteTargetSet &&
+              s.ed.pasteTarget==0 && !s.toasts.empty() && s.toasts.back().message=="Tag pasted" &&
+              noClipNoOption && scalarNoOption,
+              "M80 long-press Paste here clones into pressed compound only",
+              "offered="+std::to_string(offered?1:0)+
+              " pasted="+std::to_string(pasted?1:0)+
+              " source="+std::to_string(sourceKept?1:0)+
+              " noClip="+std::to_string(noClipNoOption?1:0)+
+              " scalar="+std::to_string(scalarNoOption?1:0));
     }
 
     // M34 (B8): Go to root is a real overflow action and resets both the
