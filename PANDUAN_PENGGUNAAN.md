@@ -134,7 +134,7 @@ Editor hierarkis satu tampilan (tidak berpindah halaman saat membuka cabang).
 | **Undo / Redo** | Membatalkan / mengulangi edit (maksimal 200 langkah) |
 | **Search keys** | Mencari kunci NBT di seluruh dokumen; tombol **Find** dan **X** |
 | **Add tag** | Menambah tag (12+ tipe: Byte, Short, Int, Long, Float, Double, Byte[], Int[], Long[], String, List, Compound, Array) |
-| **Paste tag** | Muncul setelah ada tag yang disalin; hanya bisa ke Compound |
+| **Paste tag** | Muncul setelah ada tag yang disalin; menempel ke baris terpilih: Compound, List, Byte[]/Int[]/Long[] |
 | **Save** | Menyimpan ke path saat ini; untuk dokumen baru membuka **Save as…** transactional, bukan menulis diam-diam ke Download |
 | **Save as…** | Memilih folder/file tujuan lewat browser internal |
 | **Go to root** | Fokus ke akar dokumen |
@@ -150,15 +150,21 @@ Tekan lama sebuah baris → dialog **Tag options**:
 | **Edit** | Ubah nilai (scalar) atau elemen array |
 | **Expand / Collapse** | Buka/tutup cabang |
 | **Rename** | Dialog **Rename** dengan field "New name" + keyboard perangkat (hanya untuk tag di dalam Compound) |
-| **Copy** | Menyalin tag ke clipboard internal |
-| **Paste here** | Muncul setelah ada tag disalin **dan** baris yang ditekan adalah Compound; menempel tepat ke Compound itu |
+| **Copy** | Menyalin tag ke clipboard internal; pada elemen array `[i]` menyalin **nilai** elemen itu |
+| **Paste here** | Muncul setelah ada isi clipboard **dan** baris yang ditekan bisa menerimanya; menempel tepat ke baris itu |
 | **Remove** | Konfirmasi hapus tag |
 
-Catatan:
-- **Paste** hanya berlaku untuk Compound. Jika node terpilih adalah List, aplikasi menampilkan
-  pesan "Paste works into compounds".
+Catatan paste:
+- **Compound** → tag ditempel sebagai anak baru dengan nama sama seperti aslinya. Nama ganda
+  di Compound yang sama ditolak dengan pesan jelas.
+- **List** → tag ditempel sebagai elemen baru **tanpa nama** (elemen List memang tanpa nama di
+  format NBT). Tipe elemen harus sama dengan tipe List; List kosong otomatis mengikuti tipe yang
+  ditempel. Kalau tipenya tidak cocok, opsi **Paste here** tidak muncul.
+- **Byte[] / Int[] / Long[]** → satu nilai integer ditambahkan di akhir array. Nilai harus
+  masuk rentang array (mis. Byte harus −128..127), kalau tidak ditolak dengan pesan jelas.
+- Elemen baru selalu **ditambahkan di akhir**, perilakunya sama seperti **Add tag**.
 - **Paste here** tidak mengubah tap biasa: tap tetap expand/collapse atau membuka editor nilai.
-  Carinya lewat **long-press → Paste here**.
+  Caranya lewat **long-press → Paste here**.
 - Nama tag harus unik di dalam Compound; aplikasi menolak duplikat dengan pesan jelas.
 
 ### 5.5 Tombol BACK

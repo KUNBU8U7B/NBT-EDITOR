@@ -564,6 +564,7 @@ inline const char* msgDuplicateName()   { return "A tag with this name already e
 inline const char* msgElementMismatch() { return "List element type mismatch, it should be"; }
 inline const char* msgUnknownToEdit()   { return "Unknown tag to edit, report to developers."; }
 inline const char* msgOutOfBoundsFor2() { return "Out of bounds for byte."; }
+inline const char* msgOutOfBoundsInt()  { return "Out of bounds for int."; }
 inline const char* msgOutOfBoundsFor()  { return "Only tags of the matching type can be added here."; }
 
 enum class RangeCheck { Ok, OutLow, OutHigh, NotNumeric, NotFinite };
@@ -2466,7 +2467,14 @@ struct EditorState {
     bool showSearch = false;
     // clipboard
     bool hasClip = false;
-    uint32_t clipIdx = 0;
+    uint32_t clipIdx = 0;         // only when clipValue == false
+    // A copied ARRAY ELEMENT is a value, not an arena node: array payloads
+    // (bytes/longs) have no node to reference.  It is stored here instead of
+    // being appended to the document, so it never inflates the tag count, is
+    // never serialized, and needs no special handling across undo/redo.
+    bool clipValue = false;
+    nbt::Type clipValueType = nbt::Type::End;
+    int64_t clipValueData = 0;
     // "Paste here" target from long-press; not the generic selected-row target
     bool pasteTargetSet = false;
     uint32_t pasteTarget = 0;
@@ -4489,6 +4497,8 @@ ui::Node buildHelp(AppState& a) {
         {true,  "Editing"},
         {false, "Tap a row: drill down / edit value"},
         {false, "Long press: rename, delete, copy, move"},
+        {false, "Copy: a tag, or one array element value"},
+        {false, "Paste here: compound, list, or array (appended)"},
         {false, "+ adds a tag of any of the 13 types"},
         {false, "Search filters keys across the document"},
         {false, ""},
@@ -6495,35 +6505,191 @@ uint32_t treeTarget(AppState& a) {
     return a.ed.doc.root;
 }
 
+// The clipboard as seen by the paste logic.  `nodeClip` is true when it holds
+// a document tag (deep-clonable by index); otherwise it holds a single array
+// element value, which is unnamed and has no children.
+struct ClipInfo {
+    bool valid = false;
+    bool nodeClip = false;
+    nbt::Type type = nbt::Type::End;
+    std::string name;
+    int64_t i = 0;
+};
+
+ClipInfo readClipboard(const AppState& a) {
+    ClipInfo c;
+    if (!a.ed.hasClip) return c;
+    if (a.ed.clipValue) {
+        c.valid = true;
+        c.type = a.ed.clipValueType;
+        c.i = a.ed.clipValueData;
+        return c;
+    }
+    if (a.ed.clipIdx >= a.ed.doc.arena.size()) return c;
+    const nbt::Node& n = a.ed.doc.arena[a.ed.clipIdx];
+    c.valid = true;
+    c.nodeClip = true;
+    c.type = n.type;
+    c.name = n.name;
+    c.i = n.i;
+    return c;
+}
+
+// Can the clipboard be dropped into `idx`?  The long-press menu uses this so
+// it only offers "Paste here" where the paste would actually succeed, instead
+// of offering it everywhere and answering with an error toast.
+bool canPasteInto(AppState& a, uint32_t idx) {
+    if (idx >= a.ed.doc.arena.size()) return false;
+    const ClipInfo clip = readClipboard(a);
+    if (!clip.valid) return false;
+    const nbt::Node& dst = a.ed.doc.arena[idx];
+    if (dst.type == nbt::Type::Compound) return !clip.name.empty();
+    if (nbt::isList(dst.type))
+        return dst.elemType == nbt::Type::End || dst.elemType == clip.type;
+    if (nbt::isArray(dst.type))
+        return clip.type == nbt::Type::Byte  || clip.type == nbt::Type::Short ||
+               clip.type == nbt::Type::Int   || clip.type == nbt::Type::Long;
+    return false;
+}
+
+// Copy one array element into the clipboard as a VALUE.  Array payloads are
+// not arena nodes, so there is no node to reference; keeping the number in the
+// editor state (not in the document) means it never shows up in the tag count,
+// is never serialized, and survives undo/redo untouched.
+bool copyArrayElement(AppState& a, uint32_t owner, size_t elementIndex) {
+    if (owner >= a.ed.doc.arena.size()) return false;
+    const nbt::Node& n = a.ed.doc.arena[owner];
+    nbt::Type t = arrayElementType(n.type);
+    int64_t value = 0;
+    if (t == nbt::Type::End || !readArrayElement(n, elementIndex, value)) return false;
+    a.ed.hasClip = true;
+    a.ed.clipValue = true;
+    a.ed.clipValueType = t;
+    a.ed.clipValueData = value;
+    pushToast(a, "Element copied", a.theme.primary);
+    return true;
+}
+
+// List elements are unnamed on the wire: validate() rejects a named list
+// element, so a clone dropped into a list must have every list-element name
+// cleared, at every nesting depth inside the clone.
+void clearNamesInsideLists(nbt::Document& doc, uint32_t idx) {
+    if (idx >= doc.arena.size()) return;
+    std::vector<uint32_t> kids = doc.arena[idx].kids;   // names only: no realloc
+    const bool insideList = nbt::isList(doc.arena[idx].type);
+    for (uint32_t child : kids) {
+        if (child >= doc.arena.size()) continue;
+        if (insideList) doc.arena[child].name.clear();
+        clearNamesInsideLists(doc, child);
+    }
+}
+
 // Shared paste implementation used by the overflow "Paste tag" action and the
-// long-press "Paste here" action. `cur` is the explicit destination compound.
+// long-press "Paste here" action.  `cur` is the explicit destination row.
+//   Compound      → named child (duplicate names rejected)
+//   List          → unnamed element of the list element type
+//   array (b/i/l) → one integer value of the array element type
+// New elements are appended, exactly like the Add flow.
 bool pasteTagInto(AppState& a, uint32_t cur) {
-    if (!a.ed.hasClip || a.ed.clipIdx >= a.ed.doc.arena.size()) {
+    if (cur >= a.ed.doc.arena.size()) {
+        pushToast(a, "This tag no longer exists.", a.theme.error);
+        return false;
+    }
+    const ClipInfo clip = readClipboard(a);
+    if (!clip.valid) {
         pushToast(a, "Nothing to paste", a.theme.error);
         return false;
     }
-    if (cur >= a.ed.doc.arena.size() || a.ed.doc.arena[cur].type != nbt::Type::Compound) {
-        pushToast(a, "Paste works into compounds", a.theme.error);
-        return false;
-    }
-    const nbt::Node& source = a.ed.doc.arena[a.ed.clipIdx];
-    if (source.name.empty()) {
-        pushToast(a, nbt::msgUnnamedTag(), a.theme.error);
-        return false;
-    }
-    for (uint32_t child : a.ed.doc.arena[cur].kids) {
-        if (child < a.ed.doc.arena.size() &&
-            a.ed.doc.arena[child].name == source.name) {
-            pushToast(a, nbt::msgDuplicateName(), a.theme.error);
+    const nbt::Type dstType = a.ed.doc.arena[cur].type;
+
+    // Materialise the clipboard as a new node: a document tag is deep-cloned,
+    // a copied array element value becomes a fresh scalar node.
+    auto materialize = [&](std::string& err) -> uint32_t {
+        if (clip.nodeClip) return cloneNode(a, a.ed.clipIdx);   // may reallocate
+        nbt::Node n;
+        n.type = clip.type;
+        n.i = clip.i;
+        if (!nbt::isScalar(n.type)) { err = "Only tags of the matching type can be added here."; return 0; }
+        uint32_t idx = (uint32_t)a.ed.doc.arena.size();
+        a.ed.doc.arena.push_back(std::move(n));
+        return idx;
+    };
+
+    if (dstType == nbt::Type::Compound) {
+        if (clip.name.empty()) {
+            pushToast(a, nbt::msgUnnamedTag(), a.theme.error);
             return false;
         }
+        for (uint32_t child : a.ed.doc.arena[cur].kids) {
+            if (child < a.ed.doc.arena.size() &&
+                a.ed.doc.arena[child].name == clip.name) {
+                pushToast(a, nbt::msgDuplicateName(), a.theme.error);
+                return false;
+            }
+        }
+        snapshotUndo(a, "paste tag");
+        std::string err;
+        uint32_t copy = materialize(err);
+        if (copy == 0 && !err.empty()) { pushToast(a, err, a.theme.error); return false; }
+        a.ed.doc.arena[cur].kids.push_back(copy);
+        commit(a);
+        pushToast(a, "Tag pasted", a.theme.primary);
+        return true;
     }
-    snapshotUndo(a, "paste tag");
-    uint32_t copy = cloneNode(a, a.ed.clipIdx);   // deep clone; may reallocate arena
-    a.ed.doc.arena[cur].kids.push_back(copy);
-    commit(a);
-    pushToast(a, "Tag pasted", a.theme.primary);
-    return true;
+
+    if (nbt::isList(dstType)) {
+        const nbt::Type elem = a.ed.doc.arena[cur].elemType;
+        if (clip.type == nbt::Type::End ||
+            (elem != nbt::Type::End && elem != clip.type)) {
+            std::string msg = nbt::msgElementMismatch();
+            msg += " ";
+            msg += nbt::typeName(elem == nbt::Type::End ? clip.type : elem);
+            pushToast(a, msg, a.theme.error);
+            return false;
+        }
+        snapshotUndo(a, "paste list element");
+        std::string err;
+        uint32_t copy = materialize(err);
+        if (copy == 0 && !err.empty()) { pushToast(a, err, a.theme.error); return false; }
+        a.ed.doc.arena[cur].kids.push_back(copy);
+        // An empty TAG_End list adopts the pasted element type, like Add does.
+        if (a.ed.doc.arena[cur].elemType == nbt::Type::End)
+            a.ed.doc.arena[cur].elemType = a.ed.doc.arena[copy].type;
+        clearNamesInsideLists(a.ed.doc, cur);
+        commit(a);
+        pushToast(a, "Tag pasted", a.theme.primary);
+        return true;
+    }
+
+    if (nbt::isArray(dstType)) {
+        if (clip.type != nbt::Type::Byte  && clip.type != nbt::Type::Short &&
+            clip.type != nbt::Type::Int   && clip.type != nbt::Type::Long) {
+            pushToast(a, "Only integer tags can be pasted into this array",
+                      a.theme.error);
+            return false;
+        }
+        const nbt::Type expected = arrayElementType(dstType);
+        if (expected == nbt::Type::Byte && (clip.i < -128 || clip.i > 127)) {
+            pushToast(a, nbt::msgOutOfBoundsFor2(), a.theme.error);
+            return false;
+        }
+        if (expected == nbt::Type::Int &&
+            (clip.i < INT32_MIN || clip.i > INT32_MAX)) {
+            pushToast(a, nbt::msgOutOfBoundsInt(), a.theme.error);
+            return false;
+        }
+        snapshotUndo(a, "paste array element");
+        if (dstType == nbt::Type::ByteArray)
+            a.ed.doc.arena[cur].bytes.push_back((uint8_t)(int8_t)clip.i);
+        else
+            a.ed.doc.arena[cur].longs.push_back(clip.i);
+        commit(a);
+        pushToast(a, "Element pasted", a.theme.primary);
+        return true;
+    }
+
+    pushToast(a, "Paste works into compounds, lists, and arrays", a.theme.error);
+    return false;
 }
 
 // Create a new child inside the selected container (or its parent).
@@ -7481,6 +7647,13 @@ inline void handleAction(AppState& a, int act) {
                 const nbt::Node& owner = a.ed.doc.arena[entry.nodeIndex];
                 options.push_back("Edit");
                 options.push_back("Remove");
+                // An array element holds a plain value; it can be copied even
+                // though it has no name and no arena node of its own.
+                if (entry.elementIndex < arrayElementCount(owner))
+                    options.push_back("Copy");
+                // Paste here appends to the owning array, like Add does.
+                if (canPasteInto(a, entry.nodeIndex))
+                    options.push_back("Paste here");
                 optionType = nbt::typeName(arrayElementType(owner.type));
             } else {
                 const nbt::Node& n = a.ed.doc.arena[entry.nodeIndex];
@@ -7491,9 +7664,10 @@ inline void handleAction(AppState& a, int act) {
                 if (entry.parent < a.ed.doc.arena.size() &&
                     a.ed.doc.arena[entry.parent].type == nbt::Type::Compound)
                     options.push_back("Rename");
-                // Paste here is explicit: only a Compound can receive a tag.
-                if (a.ed.hasClip && entry.nodeIndex < a.ed.doc.arena.size() &&
-                    n.type == nbt::Type::Compound)
+                // Paste here is explicit, and only offered for a container that can actually
+                // receive the clipboard: Compound (named child), List (element of
+                // the list element type), or byte/int/long array (integer value).
+                if (canPasteInto(a, entry.nodeIndex))
                     options.push_back("Paste here");
                 options.push_back("Copy");
                 if (removable) options.push_back("Remove");
@@ -7545,9 +7719,18 @@ inline void handleAction(AppState& a, int act) {
                 a.renameName = a.ed.doc.arena[entry.nodeIndex].name;
                 a.addError.clear();
                 openKeypad(a, "renameName", false, a.renameName);
+            } else if (choice == "Copy" && entry.kind == TreeEntryKind::ArrayElement) {
+                copyArrayElement(a, entry.nodeIndex, entry.elementIndex);
+            } else if (choice == "Paste here" &&
+                       entry.kind == TreeEntryKind::ArrayElement) {
+                // Array rows paste into the owning array itself.
+                a.ed.pasteTarget = entry.nodeIndex;
+                a.ed.pasteTargetSet = true;
+                handleAction(a, A_TREE_PASTE_HERE);
             } else if (choice == "Copy" && entry.kind == TreeEntryKind::Node) {
                 a.ed.clipIdx = entry.nodeIndex;
                 a.ed.hasClip = true;
+                a.ed.clipValue = false;        // live reference into the document
                 pushToast(a, "Tag copied", a.theme.primary);
             } else if (choice == "Paste here" && entry.kind == TreeEntryKind::Node) {
                 a.ed.pasteTarget = entry.nodeIndex;
@@ -11344,12 +11527,22 @@ static ui::Node buildKeypadResult(AppState& a) {
             page, row->rect.x + row->rect.w / 2,
             row->rect.y + row->rect.h / 2, hit);
         if (tapped && hit) dispatchHit(s, *hit, true);
-        bool optionsOk = s.tagOptionList.size() == 2 &&
-                         s.tagOptionList[0] == "Edit" && s.tagOptionList[1] == "Remove" &&
+        // An array element offers Edit/Remove/Copy.  "Paste here" only appears
+        // with a clipboard that can be appended to the owning array.
+        auto optionAt = [](const std::vector<std::string>& list, const char* name) {
+            for (size_t i = 0; i < list.size(); ++i) if (list[i] == name) return (int)i;
+            return -1;
+        };
+        int editOpt   = optionAt(s.tagOptionList, "Edit");
+        int removeOpt = optionAt(s.tagOptionList, "Remove");
+        int copyOpt   = optionAt(s.tagOptionList, "Copy");
+        int pasteOpt  = optionAt(s.tagOptionList, "Paste here");
+        bool optionsOk = editOpt == 0 && removeOpt == 1 && copyOpt == 2 && pasteOpt < 0 &&
+                         s.tagOptionList.size() == 3 &&
                          s.tagOptionEntry.kind == TreeEntryKind::ArrayElement &&
                          s.tagOptionEntry.nodeIndex == idx && s.tagOptionEntry.elementIndex == 0;
 
-        s.ed.selected = 1;  // the Remove option in the modal body
+        s.ed.selected = removeOpt;  // the Remove option in the modal body
         handleAction(s, A_TAG_OPTION);
         bool removeTargetsElement = s.dialog.open && s.deleteEntry.kind == TreeEntryKind::ArrayElement &&
                                     s.deleteEntry.nodeIndex == idx && s.deleteEntry.elementIndex == 0;
@@ -11373,7 +11566,7 @@ static ui::Node buildKeypadResult(AppState& a) {
             editPage, editRow->rect.x + editRow->rect.w / 2,
             editRow->rect.y + editRow->rect.h / 2, editHit);
         if (editTapped && editHit) dispatchHit(e, *editHit, true);
-        e.ed.selected = 0;  // the Edit option in the modal body
+        e.ed.selected = optionAt(e.tagOptionList, "Edit");  // the Edit option
         handleAction(e, A_TAG_OPTION);
         bool editTargetsElement = e.valueOpen && e.valueIsArrayElement &&
                                   e.valueIdx == editIdx && e.valueArrayElementIndex == 0;
@@ -13488,6 +13681,242 @@ static ui::Node buildKeypadResult(AppState& a) {
               "M84 tree scroll builds only visible rows with full index preserved",
               "rows="+std::to_string(treeRows.size())+" full="+std::to_string(full)+
               " selected="+std::to_string(selectedVisible?1:0));
+    }
+
+    // M85: paste into a TAG_List appends an UNNAMED element of the list element
+    // type (validate() rejects named list elements), a mismatching element type
+    // is never offered, and an empty TAG_End list adopts the pasted type.
+    {
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.pathIdx={s.ed.doc.root};
+        auto add=[&](nbt::Type t, const std::string& name)->uint32_t {
+            nbt::Node n; n.type=t; n.name=name;
+            uint32_t idx=(uint32_t)s.ed.doc.arena.size();
+            s.ed.doc.arena.push_back(std::move(n));
+            s.ed.doc.arena[s.ed.doc.root].kids.push_back(idx);
+            return idx;
+        };
+        auto addTo=[&](uint32_t parent, nbt::Type t)->uint32_t {
+            nbt::Node n; n.type=t;
+            uint32_t idx=(uint32_t)s.ed.doc.arena.size();
+            s.ed.doc.arena.push_back(std::move(n));
+            s.ed.doc.arena[parent].kids.push_back(idx);
+            return idx;
+        };
+        uint32_t src=add(nbt::Type::String,"Source");
+        s.ed.doc.arena[src].s="copied";
+        uint32_t listStr=add(nbt::Type::List,"ListStr");
+        s.ed.doc.arena[listStr].elemType=nbt::Type::String;
+        uint32_t old=addTo(listStr,nbt::Type::String);
+        s.ed.doc.arena[old].s="old";
+        uint32_t listEmpty=add(nbt::Type::List,"ListEmpty");
+        uint32_t listInt=add(nbt::Type::List,"ListInt");
+        s.ed.doc.arena[listInt].elemType=nbt::Type::Int;
+        // A list of compounds: the dropped tag itself must lose its name, but
+        // the names of the tags INSIDE it must survive.
+        uint32_t cmp=add(nbt::Type::Compound,"Cmp");
+        uint32_t inner=addTo(cmp,nbt::Type::Int);
+        s.ed.doc.arena[inner].name="Inner"; s.ed.doc.arena[inner].i=3;
+        uint32_t listCmp=add(nbt::Type::List,"ListCmp");
+        s.ed.doc.arena[listCmp].elemType=nbt::Type::Compound;
+
+        auto findRow=[&](uint32_t idx)->int {
+            auto entries=visibleTreeItems(s);
+            for(int i=0;i<(int)entries.size();++i)
+                if(entries[i].kind==TreeEntryKind::Node && entries[i].nodeIndex==idx) return i;
+            return -1;
+        };
+        auto pasteHere=[&](int row)->bool {
+            s.ed.selected=row;
+            handleAction(s,A_TREE_LONG);
+            int opt=-1;
+            for(size_t i=0;i<s.tagOptionList.size();++i)
+                if(s.tagOptionList[i]=="Paste here") opt=(int)i;
+            if(opt<0) return false;               // not offered: no error path either
+            s.ed.selected=opt;
+            handleAction(s,A_TAG_OPTION);
+            return true;
+        };
+        s.ed.clipIdx=src; s.ed.hasClip=true;
+
+        bool offered=pasteHere(findRow(listStr));
+        uint32_t pasted=s.ed.doc.arena[listStr].kids.size()==2
+            ? s.ed.doc.arena[listStr].kids.back() : 0;
+        bool appended=pasted>0 && pasted<s.ed.doc.arena.size() &&
+                      s.ed.doc.arena[pasted].type==nbt::Type::String &&
+                      s.ed.doc.arena[pasted].name.empty() &&      // list elements are unnamed
+                      s.ed.doc.arena[pasted].s=="copied" &&
+                      s.ed.doc.arena[listStr].elemType==nbt::Type::String &&
+                      s.ed.doc.arena[listStr].kids.front()==old;  // previous element kept
+        bool valid=nbt::validate(s.ed.doc).empty();               // savable, not corrupt
+        handleAction(s,A_TREE_UNDO);
+        bool undone=s.ed.doc.arena[listStr].kids.size()==1;
+        handleAction(s,A_TREE_REDO);
+        bool redone=s.ed.doc.arena[listStr].kids.size()==2;
+
+        bool emptyOffered=pasteHere(findRow(listEmpty));
+        bool adopted=s.ed.doc.arena[listEmpty].elemType==nbt::Type::String &&
+                     s.ed.doc.arena[listEmpty].kids.size()==1 &&
+                     nbt::validate(s.ed.doc).empty();
+        bool mismatchOffered=pasteHere(findRow(listInt));
+        bool mismatchBlocked=!mismatchOffered &&
+                             s.ed.doc.arena[listInt].kids.empty() &&
+                             nbt::validate(s.ed.doc).empty();
+
+        // Compound into a list of compounds.
+        s.ed.clipIdx=cmp; s.ed.hasClip=true; s.ed.clipValue=false;
+        bool cmpPasted=pasteHere(findRow(listCmp));
+        uint32_t clone=s.ed.doc.arena[listCmp].kids.size()==1
+            ? s.ed.doc.arena[listCmp].kids.back() : 0;
+        bool cmpOk=clone>0 && clone<s.ed.doc.arena.size() &&
+                     s.ed.doc.arena[clone].type==nbt::Type::Compound &&
+                     s.ed.doc.arena[clone].name.empty() &&        // element unnamed
+                     !s.ed.doc.arena[clone].kids.empty() &&
+                     s.ed.doc.arena[s.ed.doc.arena[clone].kids.front()].name=="Inner" &&
+                     nbt::validate(s.ed.doc).empty();             // children keep names
+
+        check(offered && appended && valid && undone && redone &&
+              emptyOffered && adopted && mismatchBlocked && cmpPasted && cmpOk &&
+              s.ed.dirty,
+              "M85 paste into list appends unnamed element, empty list adopts type",
+              "offered="+std::to_string(offered?1:0)+
+              " appended="+std::to_string(appended?1:0)+
+              " valid="+std::to_string(valid?1:0)+
+              " undo="+std::to_string(undone?1:0)+
+              " redo="+std::to_string(redone?1:0)+
+              " empty="+std::to_string(emptyOffered?1:0)+
+              " adopted="+std::to_string(adopted?1:0)+
+              " mismatch="+std::to_string(mismatchOffered?1:0)+
+              " compound="+std::to_string(cmpOk?1:0));
+    }
+
+    // M86: paste into byte/int/long arrays appends one integer value in range,
+    // an array element can be copied (value clipboard) then pasted back, and a
+    // detached clipboard survives an undo that replaced the arena.
+    {
+        AppState s = makeArrayState();
+        uint32_t byteIdx = findNamedIndex(s.ed.doc, "byteArray");
+        uint32_t intIdx  = findNamedIndex(s.ed.doc, "intArray");
+        uint32_t longIdx = findNamedIndex(s.ed.doc, "longArray");
+        uint32_t num = (uint32_t)s.ed.doc.arena.size();
+        { nbt::Node n; n.type=nbt::Type::Int; n.name="Num"; n.i=42;
+          s.ed.doc.arena.push_back(std::move(n));
+          s.ed.doc.arena[s.ed.doc.root].kids.push_back(num); }
+        uint32_t big = (uint32_t)s.ed.doc.arena.size();
+        { nbt::Node n; n.type=nbt::Type::Long; n.name="Big"; n.i=5000000000LL;
+          s.ed.doc.arena.push_back(std::move(n));
+          s.ed.doc.arena[s.ed.doc.root].kids.push_back(big); }
+
+        auto optionAt=[](const std::vector<std::string>& list, const char* name)->int {
+            for(size_t i=0;i<list.size();++i) if(list[i]==name) return (int)i;
+            return -1;
+        };
+        // Long-press a concrete tree row found by (row id, row text).
+        auto longPress=[&](const char* id, const char* text)->bool {
+            ui::Node page=buildScreen(s);
+            const ui::Node* row=nullptr;
+            std::function<void(const ui::Node&)> find=[&](const ui::Node& n) {
+                if(row) return;
+                if(n.kind==ui::Kind::TreeRow && n.id==id && n.text==text) { row=&n; return; }
+                for(const auto& k:n.kids) find(k);
+            };
+            find(page);
+            const ui::Node* hit=nullptr;
+            bool tapped=row && ui::hitTestInteractive(
+                page,row->rect.x+row->rect.w/2,row->rect.y+row->rect.h/2,hit);
+            if(tapped && hit) dispatchHit(s,*hit,true);
+            return tapped;
+        };
+        auto choose=[&](const char* option)->bool {
+            int opt=optionAt(s.tagOptionList,option);
+            if(opt<0) return false;
+            s.ed.selected=opt;
+            handleAction(s,A_TAG_OPTION);
+            return true;
+        };
+
+        // 1. Copy element [0] of the int array (value 7) into the clipboard.
+        const size_t arenaBefore=s.ed.doc.arena.size();
+        s.ed.pathIdx={s.ed.doc.root,intIdx};
+        bool rowFound=longPress("array_element","[0]");
+        bool copied=rowFound && choose("Copy") && s.ed.hasClip && s.ed.clipValue &&
+                     s.ed.clipValueType==nbt::Type::Int && s.ed.clipValueData==7 &&
+                     s.ed.doc.arena.size()==arenaBefore;   // clipboard is not in the document
+        bool noCopyOptionGone=optionAt(s.tagOptionList,"Edit")==0 &&
+                              optionAt(s.tagOptionList,"Remove")==1 &&
+                              optionAt(s.tagOptionList,"Copy")==2;
+
+        // 2. Paste that value into the long array (appends, like Add).
+        s.ed.pathIdx={s.ed.doc.root,longIdx};
+        bool elemPasted=longPress("array_element","[0]") && choose("Paste here") &&
+                        s.ed.doc.arena[longIdx].longs.size()==4 &&
+                        s.ed.doc.arena[longIdx].longs.back()==7;
+
+        // 3. A scalar Int 42 appends into the byte array.
+        s.ed.clipIdx=num; s.ed.hasClip=true; s.ed.clipValue=false;
+        s.ed.pathIdx={s.ed.doc.root,byteIdx};
+        bool bytePasted=longPress("tree_node","byteArray") && choose("Paste here") &&
+                        s.ed.doc.arena[byteIdx].bytes.size()==4 &&
+                        s.ed.doc.arena[byteIdx].bytes.back()==42;
+
+        // 4. 5e9 cannot fit an Int array: refused with the range message, array
+        //    unchanged (the menu still offers the paste; the value is checked
+        //    when it is applied, like every other range check in the editor).
+        s.ed.clipIdx=big; s.ed.hasClip=true; s.ed.clipValue=false;
+        s.ed.pathIdx={s.ed.doc.root,intIdx};
+        bool bigOffered=longPress("tree_node","intArray") && choose("Paste here");
+        bool bigBlocked=bigOffered &&
+                        s.ed.doc.arena[intIdx].longs.size()==3 &&
+                        !s.toasts.empty() &&
+                        s.toasts.back().message==nbt::msgOutOfBoundsInt();
+
+        // 5. A string clipboard is not offered on an array row at all.
+        s.ed.doc.arena.push_back(nbt::Node{});
+        s.ed.doc.arena.back().type=nbt::Type::String;
+        s.ed.doc.arena.back().name="Str";
+        s.ed.doc.arena.back().s="text";
+        s.ed.doc.arena[s.ed.doc.root].kids.push_back((uint32_t)s.ed.doc.arena.size()-1);
+        uint32_t str=(uint32_t)s.ed.doc.arena.size()-1;
+        s.ed.clipIdx=str; s.ed.hasClip=true; s.ed.clipValue=false;
+        s.ed.pathIdx={s.ed.doc.root,byteIdx};
+        bool strOffered=longPress("tree_node","byteArray") &&
+                        optionAt(s.tagOptionList,"Paste here")>=0;
+        bool strBlocked=!strOffered && s.ed.doc.arena[byteIdx].bytes.size()==4;
+
+        // 6. Undo/redo of the byte append, then the document must still save.
+        handleAction(s,A_TREE_UNDO);
+        bool undone=s.ed.doc.arena[byteIdx].bytes.size()==3;
+        handleAction(s,A_TREE_REDO);
+        bool redone=s.ed.doc.arena[byteIdx].bytes.size()==4;
+        const bool valid=nbt::validate(s.ed.doc).empty();
+
+        // 7. A detached clipboard copied AFTER the undone edit must survive the
+        //    arena swap: without carrying it, clipIdx would name another tag.
+        handleAction(s,A_TREE_UNDO);            // undo the byte append again
+        s.ed.pathIdx={s.ed.doc.root,longIdx};
+        bool reCopied=longPress("array_element","[0]") && choose("Copy");
+        handleAction(s,A_TREE_UNDO);            // replace the arena once more
+        bool clipIntact=reCopied && s.ed.hasClip && s.ed.clipValue &&
+                        s.ed.clipValueType==nbt::Type::Long &&
+                        s.ed.clipValueData==9223372036854775807LL;
+        bool clipPastes=clipIntact && longPress("tree_node","longArray") &&
+                        choose("Paste here") &&
+                        s.ed.doc.arena[longIdx].longs.size()==4 &&
+                        s.ed.doc.arena[longIdx].longs.back()==9223372036854775807LL;
+
+        check(copied && noCopyOptionGone && elemPasted && bytePasted && bigBlocked &&
+              strBlocked && valid && undone && redone && clipIntact && clipPastes,
+              "M86 array paste appends in-range value and array element copy works",
+              "copied="+std::to_string(copied?1:0)+
+              " options="+std::to_string(noCopyOptionGone?1:0)+
+              " elem="+std::to_string(elemPasted?1:0)+
+              " byte="+std::to_string(bytePasted?1:0)+
+              " bigBlocked="+std::to_string(bigBlocked?1:0)+
+              " str="+std::to_string(strBlocked?1:0)+
+              " valid="+std::to_string(valid?1:0)+
+              " undo="+std::to_string(undone?1:0)+
+              " clipIntact="+std::to_string(clipIntact?1:0)+
+              " clipPastes="+std::to_string(clipPastes?1:0));
     }
 
     // M83: image cache must stay bounded; oldest entries evict first, newest
