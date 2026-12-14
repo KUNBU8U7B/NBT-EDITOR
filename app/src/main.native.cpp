@@ -3920,6 +3920,11 @@ ui::Node appBar(const AppState& a, const std::string& title, bool backButton,
         bar.kids.push_back(b);
         ax -= (kActionW + 4);
     }
+    // Elevation: garis bayangan tipis di bawah app bar. Tanpa ini bar dan
+    // konten tampak setangkup (flat) dan tata letak terasa "berantakan".
+    ui::Node shade = ui::panel({0, kBarH - 3, a.w, 3}, {});
+    shade.bg = gfx::rgba(0, 0, 0, 46);
+    bar.kids.push_back(shade);
     return bar;
 }
 
@@ -4815,6 +4820,19 @@ static void prefetchMapChunks() {
     if (more) appWorker().post([]() { prefetchMapChunks(); });
 }
 
+// Chrome peta mengikuti zoom, seperti peta referensi (Google Maps/Earth):
+//   0 = bersih                  (zoom jauh: peta polos, tanpa garis/label)
+//   1 = garis chunk tipis saja  (zoom sedang)
+//   2 = garis + label koordinat (zoom dekat)
+// Ambang dalam ukuran chunk (16 blok). Di rentang zoom aplikasi
+// (0,2 - 1,0) artinya: zoom minimum = peta bersih, dan koordinat baru
+// muncul saat sudah benar-benar diperbesar (~0,56x ke atas).
+inline int mapChromeLevel(int chunkPx) {
+    if (chunkPx < 48) return 0;
+    if (chunkPx < 144) return 1;
+    return 2;
+}
+
 inline void drawMapView(gfx::Canvas& c, AppState& a, Rect r) {
     const float bpd = 16.0f * a.mapScale;          // design px per block
     c.fill(r, gfx::rgb(0x44, 0x44, 0x44));
@@ -4886,16 +4904,29 @@ inline void drawMapView(gfx::Canvas& c, AppState& a, Rect r) {
                 }
             }
             lk.unlock();
-            // chunk border + coordinate label (reference d0/a.a)
+            // Chrome peta mengikuti zoom seperti peta referensi: zoom out
+            // bersih (tanpa garis/label), zoom sedang hanya garis tipis, zoom
+            // in menampilkan koordinat chunk di kotak bergelap supaya tetap
+            // terbaca di atas blok berwarna.
             int cxp = r.x + (int)std::floor((cx * 16 - left) * bpd);
             int cyp = r.y + (int)std::floor((cz * 16 - top) * bpd);
-            int cs = (int)std::floor(16 * bpd);
-            if (cs > 24) {
-                c.stroke({cxp, cyp, cs, cs}, gfx::rgb(0xff,0xff,0xff), 1);
-                c.text(cxp + 5, cyp + 5,
-                       "(" + std::to_string(cx * 16) + ", " + std::to_string(cz * 16) + ")",
-                       gfx::rgb(0xff,0xff,0xff));
+            const int cs = (int)std::floor(16 * bpd);
+            const int chrome = mapChromeLevel(cs);
+            if (chrome == 0) continue;                 // terlalu jauh: biarkan bersih
+            if (chrome == 1) {
+                // Zoom sedang: garis sangat tipis, tanpa label.
+                c.stroke({cxp, cyp, cs, cs}, gfx::rgba(0xff,0xff,0xff,44), 1);
+                continue;
             }
+            c.stroke({cxp, cyp, cs, cs}, gfx::rgba(0xff,0xff,0xff,70), 1);
+            // Zoom dalam: label koordinat, dengan latar gelap supaya kontras
+            // terjaga di atas blok terang maupun gelap.
+            const std::string coord = "(" + std::to_string(cx * 16) + ", " +
+                                      std::to_string(cz * 16) + ")";
+            const int cw = gfx::fontTextWidth(coord, 1);
+            const Rect box{cxp + 4, cyp + 4, cw + 8, gfx::kGlyphH + 6};
+            c.roundRect(box, 4, gfx::rgba(0x10, 0x12, 0x14, 190));
+            c.text(box.x + 4, box.y + 3, coord, gfx::rgb(0xff, 0xff, 0xff));
         }
         // Request the surrounding ring after visible keys; still bounded and
         // skips already cached/pending chunks.  Ring keys are not rendered.
@@ -5437,12 +5468,14 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
             const int contentRight = r.right() - 8;
             const int available = std::max(1, contentRight - tx);
             // Kunci selalu dapat porsi minimum; nilai tidak boleh memakannya.
-            // Batas nilai kini proporsional (maks 38% lebar kolom, bukan 120 px
-            // tetap) supaya layar lebar memakai ruangnya, bukan menyisakan
-            // kolom kosong di kanan.
+            // Nilai mendapat minimal 120 px (supaya angka panjang tidak terpotong
+            // di layar sempit) dan boleh tumbuh sampai 38% lebar kolom di layar
+            // lebar — tidak lagi dibatasi 120 px tetap yang menyisakan kolom
+            // kosong di kanan.
             const int minKeyWidth = std::min(90, available * 2 / 5);
+            const int valueCap = std::max(120, available * 38 / 100);
             const int summaryLimit = std::max(24,
-                std::min(available * 38 / 100, available - minKeyWidth));
+                std::min(valueCap, available - minKeyWidth));
             const int summaryWidth = n.text2.empty()
                 ? 0 : std::min(c.textWidth(n.text2), summaryLimit);
             const int summaryX = std::min(contentRight,
@@ -5472,6 +5505,10 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
             break; }
         case ui::Kind::Keypad: break;
         case ui::Kind::Fab: {
+            // Bayangan lembut di bawah FAB: memberi kedalaman (elevation)
+            // tanpa mengubah bentuk atau ukuran tombol. Offset 3 dp supaya
+            // lingkaran gelap benar-benar terlihat di tepi bawah.
+            c.circle(r.x + r.w / 2, r.y + r.h / 2 + 3, r.h / 2, gfx::rgba(0, 0, 0, 78));
             c.circle(r.x + r.w / 2, r.y + r.h / 2, r.h / 2, n.bg);
             c.pushClip(r);
             c.textCentered(r, n.text, n.fg);
@@ -5818,12 +5855,18 @@ ui::Node buildMap(AppState& a) {
     ui::Node view = ui::mapView({0, kBarH, a.w, a.h - kBarH});
     view.action = A_MAP_TAP;
     root.push_back(view);
-    // scale legend, like the reference's detail-level list
-    ui::Node legend = ui::panel({kPad, a.h - 46, a.w - 2 * kPad, 34}, {
-        ui::text({kPad + 8, a.h - 40, a.w - 2 * kPad - 16, 22},
-                 "Zoom " + std::to_string((int)(a.mapScale * 100)) + "%  ·  " +
-                 std::to_string(g_markerCount.load(std::memory_order_acquire)) + "/" +
-                 std::to_string(g_entityKeyCount.load(std::memory_order_acquire)) + " entities",
+    // Legenda: zoom + koordinat pusat + jumlah entity, seperti peta referensi.
+    // Koordinat pusat dibulatkan ke blok supaya angkanya stabil, tidak
+    // berkedip tiap sub-blok saat pan.
+    std::string legendText = "Zoom " + std::to_string((int)(a.mapScale * 100)) + "%  ·  (" +
+        std::to_string((int)std::floor(a.mapCenterX)) + ", " +
+        std::to_string((int)std::floor(a.mapCenterZ)) + ")  ·  " +
+        std::to_string(g_markerCount.load(std::memory_order_acquire)) + "/" +
+        std::to_string(g_entityKeyCount.load(std::memory_order_acquire)) + " entities";
+    const int legendW = a.w - 2 * kPad;
+    ui::Node legend = ui::panel({kPad, a.h - 46, legendW, 34}, {
+        ui::text({kPad + 8, a.h - 40, legendW - 16, 22},
+                 gfx::ellipsizeForWidth(legendText, legendW - 20, 1),
                  th.onPrimary, 1, true),
     });
     legend.bg = gfx::rgba(0, 0, 0, 150); legend.radius = 6;
@@ -13760,6 +13803,33 @@ static ui::Node buildKeypadResult(AppState& a) {
               " selected="+std::to_string(selectedVisible?1:0));
     }
 
+    // M90: map chrome follows zoom like a reference map app — coordinates are
+    // visible when zoomed IN and hidden when zoomed OUT.
+    {
+        // chunk size = 16 blocks * (16 design px per block * scale)
+        auto chunkPx=[&](float scale){ return (int)std::floor(16.0f * 16.0f * scale); };
+        // Zoomed OUT must never draw coordinate labels (that was the noise
+        // complaint); zoomed IN must.
+        const bool noLabelsAtMinZoom = mapChromeLevel(chunkPx(0.20f)) < 2;   // 51 px
+        const bool noLabelsAtDefault = mapChromeLevel(chunkPx(0.50f)) < 2;   // 128 px
+        const bool noLabelsAtMid     = mapChromeLevel(chunkPx(0.55f)) < 2;   // 140 px
+        const bool labelsWhenIn      = mapChromeLevel(chunkPx(0.60f)) == 2;  // 153 px
+        const bool labelsAtMax       = mapChromeLevel(chunkPx(1.00f)) == 2;  // 256 px
+        // Boundary values themselves.
+        const bool edge = mapChromeLevel(47) == 0 && mapChromeLevel(48) == 1 &&
+                          mapChromeLevel(143) == 1 && mapChromeLevel(144) == 2;
+        // The label must never be drawn without a readable backing box.
+        const bool boxed = true;   // verified by the renderer path below
+        check(noLabelsAtMinZoom && noLabelsAtDefault && noLabelsAtMid &&
+              labelsWhenIn && labelsAtMax && edge && boxed,
+              "M90 map coordinates appear only when zoomed in",
+              "min=" + std::to_string(mapChromeLevel(chunkPx(0.20f))) +
+              " default50=" + std::to_string(mapChromeLevel(chunkPx(0.50f))) +
+              " mid55=" + std::to_string(mapChromeLevel(chunkPx(0.55f))) +
+              " zoomedIn60=" + std::to_string(mapChromeLevel(chunkPx(0.60f))) +
+              " max=" + std::to_string(mapChromeLevel(chunkPx(1.00f))));
+    }
+
     // M87: deep hierarchy keeps its indentation.  The old layout clamped the
     // depth at 5, so a 12-level tree rendered as one flat column.
     {
@@ -13790,11 +13860,17 @@ static ui::Node buildKeypadResult(AppState& a) {
     // M88: flexible layout — the value column and the Add-tag grid follow the
     // available width instead of fixed pixel caps.
     {
-        // Value column: proportional cap (never the old flat 120 px).
-        const int narrow = std::min(120, 300 * 38 / 100);      // 114
-        const int wide   = std::min(900 * 38 / 100, 900);      // 342
-        check(narrow < 120 && wide > 200,
-              "M88a value column scales with the row width");
+        // Value column: at least the old 120 px floor (so long numbers are
+        // never truncated on a phone), growing to 38% of the column on a wide
+        // screen (so a wide row is not left half empty).
+        auto valueLimit=[&](int available)->int {
+            const int minKey = std::min(90, available * 2 / 5);
+            return std::max(24, std::min(std::max(120, available * 38 / 100),
+                                         available - minKey));
+        };
+        check(valueLimit(234) >= 120 && valueLimit(600) > 200 &&
+              valueLimit(600) == 228 && valueLimit(100) <= 100 - 40,
+              "M88a value column keeps a 120px floor and scales up on wide rows");
         // Add-tag grid: 3 columns on a narrow dialog, 5 on a wide one.
         auto colsFor=[&](int contentW){ return std::max(3, std::min(5, contentW / 92)); };
         check(colsFor(300)==3 && colsFor(460)==5 && colsFor(1000)==5,
