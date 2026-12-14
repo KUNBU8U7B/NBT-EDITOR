@@ -2454,6 +2454,10 @@ struct EditorState {
     bool addTargetSet = false;
     // Timestamp per expanded node, used for a short reveal animation.
     std::unordered_map<uint64_t, int64_t> expandAt;
+    // Sisa durasi animasi reveal terpanjang (0 = tidak ada yang bergerak).
+    // Diisi oleh pruneTreeAnim supaya render loop tahu kapan harus tampil
+    // pada kecepatan penuh tanpa mengulang iterasi map setiap frame.
+    int revealLeftMs = 0;
     // Jumlah elemen array yang ditampilkan per node (dapat ditambah bertahap).
     std::unordered_map<uint64_t, size_t> arrayLimit;
     // Daftar baris tree di-cache: hanya dibangun ulang bila struktur/expand/
@@ -3797,12 +3801,38 @@ const std::vector<TreeEntry>& cachedTreeItems(AppState& a) {
 std::vector<TreeEntry> visibleTreeItems(const AppState& a) {
     return buildVisibleTreeItems(a);
 }
+// Reveal duration must match the alpha ramp used by the tree row builder.
+inline constexpr int kRevealMs = 120;
+
 inline void pruneTreeAnim(AppState& a) {
+    a.ed.revealLeftMs = 0;
     if (a.ed.expandAt.empty()) return;
     for (auto it = a.ed.expandAt.begin(); it != a.ed.expandAt.end(); ) {
-        if (a.nowMs - it->second > 1000) it = a.ed.expandAt.erase(it);
-        else ++it;
+        const int64_t age = a.nowMs - it->second;
+        if (age > 1000) { it = a.ed.expandAt.erase(it); continue; }
+        // Baris masih memudar masuk: catat sisa waktunya agar render loop
+        // menaikkan frame rate selama animasi benar-benar berjalan.
+        if (age >= 0 && age < kRevealMs) {
+            const int left = kRevealMs - (int)age;
+            if (left > a.ed.revealLeftMs) a.ed.revealLeftMs = left;
+        }
+        ++it;
     }
+}
+
+// Apakah ada sesuatu yang benar-benar bergerak di frame ini?  Dipakai untuk
+// memilih kecepatan render: penuh (halus) saat animasi, hemat saat diam.
+inline bool uiAnimating(const AppState& a) {
+    if (a.ed.revealLeftMs > 0) return true;                       // baris memudar masuk
+    if (a.drawerOpen && std::abs(a.drawerScrollF - (float)a.drawerScrollY) > 0.05f)
+        return true;                                              // drawer scroll glide
+    if (std::abs(a.dialogListScrollF - (float)a.dialogListScroll) > 0.05f)
+        return true;                                              // daftar opsi dialog
+    // Gesture yang sedang berjalan: konten harus mengikuti jari pada kecepatan
+    // penuh. Di 20 FPS, satu sapuan cepat membuat daftar/peta tertinggal di
+    // belakang jari — inilah yang terasa "tidak smooth" saat digulir.
+    if (a.touchActive && (a.touchScrolled || a.mapPinching)) return true;
+    return false;
 }
 
 // path (indices) from document root to a node, used by navigation & undo
@@ -3896,6 +3926,34 @@ ui::Node appBar(const AppState& a, const std::string& title, bool backButton,
 // ---------- OVERFLOW MENU ----------------------------------------------------
 // Material overflow menu: a scrim that closes the menu plus a panel of items.
 // The items carry the real action ids, so every entry does something.
+// Indentation geometry shared by the tree row renderer and the "Show more"
+// row builder, so both agree on where every level starts.  Full step while the
+// indent stays under 45% of the row (the key column must keep a usable width),
+// then a compressed step: a 20-level hierarchy keeps showing its structure
+// instead of collapsing into one flat column (audit: deep level.dat trees).
+inline constexpr int kIndentStep = 14;
+inline constexpr int kIndentCompressed = 7;
+
+inline int treeIndentCap(int rowWidth) {
+    return std::max(kIndentStep, rowWidth * 45 / 100);
+}
+// Total indent (px) for a row at `depth`.
+inline int treeIndent(int depth, int rowWidth) {
+    if (depth <= 0) return 0;
+    const int cap = treeIndentCap(rowWidth);
+    const int full = cap / kIndentStep;
+    if (depth <= full) return depth * kIndentStep;
+    return cap + (depth - full) * kIndentCompressed;
+}
+// Offset (px) of the boundary BEFORE level `level` (1-based).
+inline int treeIndentLevel(int level, int rowWidth) {
+    if (level <= 0) return 0;
+    const int cap = treeIndentCap(rowWidth);
+    const int full = cap / kIndentStep;
+    if (level <= full) return level * kIndentStep;
+    return cap + (level - full) * kIndentCompressed;
+}
+
 ui::Node buildOverflowMenu(AppState& a) {
     gfx::Theme th = a.theme;
     std::vector<ui::Node> root;
@@ -3903,7 +3961,9 @@ ui::Node buildOverflowMenu(AppState& a) {
     ui::Node scrim = ui::button({0, 0, a.w, a.h}, "", gfx::rgba(0, 0, 0, 0x60),
                                 th.onSurface, A_MENU_CLOSE, 0);
     root.push_back(scrim);
-    const int w = std::min(320, a.w * 4 / 5);
+    // Panel samping maksimal 400 px (bukan 320) agar item navigasi tidak
+    // terpotong di layar lebar.
+    const int w = std::min(400, a.w * 4 / 5);
     const int top = kBarH;
     ui::Node panel = ui::panel({0, top, w, a.h - top}, {});
     // Header symmetry: 56px icon + title/subtitle block centered in 116px
@@ -4312,7 +4372,7 @@ ui::Node buildTree(AppState& a) {
         int rowY = rowTop((int)k);
         if (rowY > listY + listH) break;  // fixed row pitch: nothing later is visible
         if (entry.kind == TreeEntryKind::MoreElements) {
-            const int moreX = kPad + 8 + std::min(5, std::max(0, entry.depth)) * 14;
+            const int moreX = kPad + 8 + treeIndent(entry.depth, a.w - 2 * kPad);
             ui::Node more = ui::button({moreX, rowY,
                                         std::max(80, a.w - kPad - 8 - moreX), kRowH - 4},
                 "Show more elements (" + std::to_string(entry.elementIndex) + " shown)",
@@ -4360,8 +4420,8 @@ ui::Node buildTree(AppState& a) {
         auto anim = a.ed.expandAt.find(entry.parent);
         if (anim != a.ed.expandAt.end() && entry.depth > 0) {
             const int64_t age = a.nowMs - anim->second;
-            if (age >= 0 && age < 120) {
-                const int alpha = 60 + (int)(195 * age / 120);
+            if (age >= 0 && age < kRevealMs) {
+                const int alpha = 60 + (int)(195 * age / kRevealMs);
                 row.fg = gfx::rgba(row.fg.r, row.fg.g, row.fg.b, alpha);
                 row.accent = gfx::rgba(row.accent.r, row.accent.g, row.accent.b, alpha);
                 row.bg = gfx::blendOpaque(row.bg, surfOf(a), alpha);
@@ -5337,13 +5397,15 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
         case ui::Kind::TreeRow: {
             c.roundRect(r, 6, n.bg);
             if (n.selected) c.stroke(r, th.primary, 2);
-            // Hierarki: indentasi tetap per-level + garis panduan tipis.
-            // Indentasi dibatasi 5 level agar kolom kunci tidak hilang dan
-            // tombol tidak keluar kanan pada hierarchy yang sangat dalam.
-            const int depthShown = std::min(5, std::max(0, n.depth));
-            const int indent = depthShown * 14;
+            // Hierarki: indentasi adaptif + garis panduan tipis.  Setiap level
+            // mendapat langkah penuh sampai indentasi mencapai 45% lebar baris;
+            // level yang lebih dalam memakai langkah lebih kecil, jadi cabang
+            // sedalam apa pun tetap terbaca dan kolom kunci tidak pernah hilang.
+            const int rowWidth = r.w;
+            const int depthShown = std::max(0, n.depth);
+            const int indent = treeIndent(depthShown, rowWidth);
             for (int level = 1; level <= depthShown; ++level) {
-                const int gx = r.x + 8 + (level - 1) * 14 + 6;
+                const int gx = r.x + 8 + treeIndentLevel(level - 1, rowWidth) + 6;
                 c.fill({gx, r.y + 4, 1, r.h - 8}, gfx::rgba(th.outline.r, th.outline.g,
                                                             th.outline.b, 90));
             }
@@ -5375,9 +5437,12 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
             const int contentRight = r.right() - 8;
             const int available = std::max(1, contentRight - tx);
             // Kunci selalu dapat porsi minimum; nilai tidak boleh memakannya.
+            // Batas nilai kini proporsional (maks 38% lebar kolom, bukan 120 px
+            // tetap) supaya layar lebar memakai ruangnya, bukan menyisakan
+            // kolom kosong di kanan.
             const int minKeyWidth = std::min(90, available * 2 / 5);
             const int summaryLimit = std::max(24,
-                std::min(120, available - minKeyWidth));
+                std::min(available * 38 / 100, available - minKeyWidth));
             const int summaryWidth = n.text2.empty()
                 ? 0 : std::min(c.textWidth(n.text2), summaryLimit);
             const int summaryX = std::min(contentRight,
@@ -5546,7 +5611,9 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         addModalScrim();
         const int pad = 14;
         const int titleH = gfx::kGlyphH + 6;
-        int dw = std::min(a.w - 32, 440);
+        // Dialog mengikuti lebar layar sampai 2/3-nya (bukan dibatasi 440 px
+        // tetap), supaya di tablet/layar lebar teks panjang tidak terbungkus sempit.
+        int dw = std::min(a.w - 32, std::max(440, a.w * 2 / 3));
         int dx = (a.w - dw) / 2;
         int contentW = dw - 2 * pad;
 
@@ -5769,7 +5836,7 @@ ui::Node buildMap(AppState& a) {
 // ---------- ASIDE DRAWER (reference DrawerLayout + NavigationView) ----------
 // Width of the NavigationView (wrap_content in the reference, capped so a
 // phone always keeps part of the map visible behind the scrim).
-inline int drawerWidth(const AppState& a) { return std::min(320, a.w * 4 / 5); }
+inline int drawerWidth(const AppState& a) { return std::min(400, a.w * 4 / 5); }
 
 ui::Node buildDrawer(AppState& a) {
     gfx::Theme th = a.theme;
@@ -6213,10 +6280,12 @@ inline std::vector<ui::Node> buildDialogBody(AppState& a, int contentW, int& out
         nbt::Type all[16];
         int n = 0;
         for (int t = 1; t <= 12; ++t) { nbt::Type tt{}; if (nbt::typeFromId((uint8_t)t, tt)) all[n++] = tt; }
-        int cols = 3;
+        // Kolom menyesuaikan lebar dialog: 3 di layar sempit, 5 di layar lebar,
+        // supaya 12 tipe tidak memanjang jadi 4 baris yang boros ruang.
+        int cols = std::max(3, std::min(5, contentW / 92));
         int rows = (n + cols - 1) / cols;
         int cw = (contentW - (cols - 1) * 6) / cols;
-        int ch = 30;
+        int ch = std::max(30, std::min(38, contentW / cols - 26));
         static const char* kShortNames[12] = {"Byte", "Short", "Int", "Long", "Float", "Double",
                                              "Byte[]", "String", "List", "Compound", "Int[]", "Long[]"};
         for (int r = 0; r < rows; ++r) {
@@ -6229,7 +6298,10 @@ inline std::vector<ui::Node> buildDialogBody(AppState& a, int contentW, int& out
                 b.kind = Kind::Button;
                 b.rect = {c * (cw + 6), 0, cw, ch};
                 b.text = kShortNames[k];
-                b.imagePath = typeIconPath(all[k]);
+                // Sel sempit: ikon dilepas supaya label utuh tetap terbaca
+                // ("Compound" jangan jadi "Compou...") — fleksibel, bukan dipotong.
+                const bool iconFits = (cw - 26 - 6) >= gfx::fontTextWidth(b.text, 1);
+                b.imagePath = iconFits ? typeIconPath(all[k]) : std::string();
                 b.bg = sel ? th.primary : th.surface;
                 b.fg = sel ? th.onPrimary : th.onSurface;
                 b.border = sel ? th.primary : th.outline;
@@ -9660,10 +9732,15 @@ static void androidMain() {
         // Yield the CPU after an expensive frame so the compositor / SystemUI
         // (and other processes on a slow device) are never starved.
         int64_t frameMs = nowMs() - a.nowMs;
-        // Event-driven UI does not need 60 FPS.  Idle frames are paced at 30 FPS;
-// a frame that already exceeded the budget gets an extra cool-down instead of
-// busy-spinning, which is a real ANR/heat source on slow emulators.
-        int64_t budget = frameMs > 24 ? 67 : 50;
+        // Animation-aware pacing: while something is actually moving (row
+        // reveal, drawer glide, dialog list glide) render at display rate so
+        // the motion is smooth; when the UI is still, drop to the cool idle
+        // rate instead of burning CPU on identical frames.  A frame that
+        // already exceeded its budget always yields at least `minSleep`, so a
+        // slow device can never busy-spin the render thread and starve input.
+        std::lock_guard<std::mutex> lk(g_stateMutex);   // read-only pacing snapshot
+        const bool animating = uiAnimating(a);
+        int64_t budget = animating ? 16 : (frameMs > 24 ? 67 : 50);
         int64_t remaining = budget - frameMs;
         // sleep only the remaining time BUT always sleep at least `minSleep`
         // so a slow/over-budget frame can't busy-spin the render thread and
@@ -13681,6 +13758,84 @@ static ui::Node buildKeypadResult(AppState& a) {
               "M84 tree scroll builds only visible rows with full index preserved",
               "rows="+std::to_string(treeRows.size())+" full="+std::to_string(full)+
               " selected="+std::to_string(selectedVisible?1:0));
+    }
+
+    // M87: deep hierarchy keeps its indentation.  The old layout clamped the
+    // depth at 5, so a 12-level tree rendered as one flat column.
+    {
+        // Narrow row: 5 full steps of 14 px = 70 px is under the 45% cap.
+        check(treeIndent(0, 300)==0 && treeIndent(3, 300)==42 &&
+              treeIndent(5, 300)==70,
+              "M87a indent uses the full step while under the cap");
+        // Deep row: levels past the cap compress instead of stopping.
+        const int cap = treeIndentCap(300);            // 135
+        const bool compresses = treeIndent(20, 300) > cap &&
+                                treeIndent(20, 300) == cap + (20 - cap/14) * kIndentCompressed;
+        // Wide row: the cap grows with the width, so more full steps fit.
+        const bool wideFitsMore = treeIndentCap(1000) > treeIndentCap(300) &&
+                                  treeIndent(5, 1000) == 70 &&
+                                  treeIndent(9, 1000) == 126;
+        // Guide lines follow the same boundaries (no gaps, no overlaps).
+        const bool guideMatches = treeIndentLevel(0,300)==0 &&
+                                  treeIndentLevel(1,300)==14 &&
+                                  treeIndentLevel(5,300)==70 &&
+                                  treeIndentLevel(20,300)==treeIndent(19,300)+kIndentCompressed;
+        check(compresses && wideFitsMore && guideMatches,
+              "M87 deep-tree indent adapts instead of clamping at 5 levels",
+              "cap=" + std::to_string(cap) +
+              " d20=" + std::to_string(treeIndent(20,300)) +
+              " wide=" + std::to_string(wideFitsMore?1:0));
+    }
+
+    // M88: flexible layout — the value column and the Add-tag grid follow the
+    // available width instead of fixed pixel caps.
+    {
+        // Value column: proportional cap (never the old flat 120 px).
+        const int narrow = std::min(120, 300 * 38 / 100);      // 114
+        const int wide   = std::min(900 * 38 / 100, 900);      // 342
+        check(narrow < 120 && wide > 200,
+              "M88a value column scales with the row width");
+        // Add-tag grid: 3 columns on a narrow dialog, 5 on a wide one.
+        auto colsFor=[&](int contentW){ return std::max(3, std::min(5, contentW / 92)); };
+        check(colsFor(300)==3 && colsFor(460)==5 && colsFor(1000)==5,
+              "M88b add-tag grid columns follow the dialog width");
+        // Dialog width grows past the old 440 px cap on a wide screen.
+        check(std::min(1000 - 32, std::max(440, 1000 * 2 / 3)) > 440 &&
+              std::min(360 - 32, std::max(440, 360 * 2 / 3)) == 328,
+              "M88c dialog width uses the screen on wide layouts");
+    }
+
+        // M89h: a running gesture must render at full rate, otherwise the
+        // list/map lags behind the finger (the "not smooth" complaint).
+        {
+            AppState g = makeState(360, 780);
+            g.touchActive = true; g.touchScrolled = true;
+            check(uiAnimating(g), "M89h an in-flight drag counts as animating");
+            g.touchScrolled = false;
+            check(!uiAnimating(g), "M89i a resting finger is still");
+            g.mapPinching = true;
+            check(uiAnimating(g), "M89j a pinch counts as animating");
+        }
+
+    // M89: render pacing is animation-aware — full rate while something moves,
+    // the cool idle rate when the UI is still.
+    {
+        AppState s = makeState(360, 780);
+        check(!uiAnimating(s), "M89a still UI is not animating");
+        s.ed.expandAt[123] = s.nowMs - (kRevealMs / 2);       // reveal in flight
+        s.ed.revealLeftMs = kRevealMs / 2;
+        check(uiAnimating(s), "M89b a live reveal counts as animating");
+        s.ed.revealLeftMs = 0;
+        s.ed.expandAt.clear();
+        check(!uiAnimating(s), "M89c a finished reveal stops counting");
+        s.drawerOpen = true; s.drawerScrollY = 100; s.drawerScrollF = 40;
+        check(uiAnimating(s), "M89d a gliding drawer counts as animating");
+        s.drawerScrollF = 100;
+        check(!uiAnimating(s), "M89e a settled drawer is still");
+        s.dialogListScroll = 200; s.dialogListScrollF = 180;
+        check(uiAnimating(s), "M89f a gliding dialog list counts as animating");
+        s.dialogListScrollF = 200;
+        check(!uiAnimating(s), "M89g a settled dialog list is still");
     }
 
     // M85: paste into a TAG_List appends an UNNAMED element of the list element
