@@ -4283,9 +4283,26 @@ ui::Node buildTree(AppState& a) {
     // rows
     const auto& entries = cachedTreeItems(a);
     std::vector<ui::Node> rows;
-    int rowY = y - a.scrollY;
-    for (size_t k = 0; k < entries.size(); ++k) {
+    const int listY = y;
+    const int listH = a.h - y - 136;
+    const int rowStep = kRowH + 4;
+    auto rowTop = [&](int k) { return listY + k * rowStep - a.scrollY; };
+    // Only build/allocate rows that can actually appear in the Scroll
+    // viewport. The row `.index` stays the FULL `visibleTreeItems` index, so
+    // selection, hit-targeting, long-press, undo sanitisation, and dialogue
+    // indices remain unchanged while off-screen text/summary work disappears.
+    size_t first = 0;
+    if (listH > 0) {
+        if (a.scrollY > kRowH)
+            first = (size_t)((a.scrollY - kRowH) / rowStep + 1);
+        while (first < entries.size() && rowTop((int)first) + kRowH <= listY) ++first;
+    } else {
+        first = entries.size();           // no viewport: do not build hidden rows
+    }
+    for (size_t k = first; k < entries.size(); ++k) {
         const TreeEntry& entry = entries[k];
+        int rowY = rowTop((int)k);
+        if (rowY > listY + listH) break;  // fixed row pitch: nothing later is visible
         if (entry.kind == TreeEntryKind::MoreElements) {
             const int moreX = kPad + 8 + std::min(5, std::max(0, entry.depth)) * 14;
             ui::Node more = ui::button({moreX, rowY,
@@ -4295,7 +4312,6 @@ ui::Node buildTree(AppState& a) {
             more.index = (int)k;
             more.border = th.outline; more.borderW = 1;
             rows.push_back(more);
-            rowY += kRowH + 4;
             continue;
         }
         std::string key;
@@ -4352,7 +4368,6 @@ ui::Node buildTree(AppState& a) {
         row.action = A_TREE_TAP;
         row.actionLong = A_TREE_LONG;
         rows.push_back(row);
-        rowY += kRowH + 4;
     }
     // scroll-independent content height (dy above is scroll-shifted)
     a.contentBottom = (int)(y + entries.size() * (kRowH + 4));
@@ -9462,7 +9477,10 @@ static void androidMain() {
         // Yield the CPU after an expensive frame so the compositor / SystemUI
         // (and other processes on a slow device) are never starved.
         int64_t frameMs = nowMs() - a.nowMs;
-        int64_t budget = frameMs > 24 ? 33 : 16;
+        // Event-driven UI does not need 60 FPS.  Idle frames are paced at 30 FPS;
+// a frame that already exceeded the budget gets an extra cool-down instead of
+// busy-spinning, which is a real ANR/heat source on slow emulators.
+        int64_t budget = frameMs > 24 ? 67 : 50;
         int64_t remaining = budget - frameMs;
         // sleep only the remaining time BUT always sleep at least `minSleep`
         // so a slow/over-budget frame can't busy-spin the render thread and
@@ -13430,6 +13448,46 @@ static ui::Node buildKeypadResult(AppState& a) {
         check(!s.importing && !s.toasts.empty() &&
               s.toasts.back().message=="Wait for the current operation to finish",
               "M82 import while busy is rejected");
+    }
+
+    // M84: tree scroll must build only visible rows while preserving FULL row
+    // indexes for selection + hit-testing.
+    {
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.pathIdx={s.ed.doc.root};
+        const int total=2000;
+        for(int i=0;i<total;++i) {
+            nbt::Node n; n.type=nbt::Type::Int; n.name="tag"+std::to_string(i); n.i=i;
+            uint32_t idx=(uint32_t)s.ed.doc.arena.size();
+            s.ed.doc.arena.push_back(std::move(n));
+            s.ed.doc.arena[s.ed.doc.root].kids.push_back(idx);
+        }
+        const size_t full=visibleTreeItems(s).size();
+        ui::Node top=buildScreen(s);
+        std::vector<const ui::Node*> treeRows;
+        std::function<void(const ui::Node&)> collect=[&](const ui::Node& n) {
+            if(n.id=="tree_node") treeRows.push_back(&n);
+            for(const auto& k:n.kids) collect(k);
+        };
+        collect(top);
+        bool topCulled=treeRows.size()<full && !treeRows.empty() &&
+                       treeRows.front()->index==0 && treeRows.back()->index<total;
+
+        // Put a selected deep row near the viewport; it must remain reachable.
+        const int selected=1200;
+        s.ed.selected=selected;
+        s.scrollY=selected*(kRowH+4)-40;
+        ui::Node top2=buildScreen(s);
+        treeRows.clear(); collect(top2);
+        bool selectedVisible=false;
+        for(const auto* r:treeRows)
+            if(r->index==selected && r->selected) selectedVisible=true;
+        bool deepCulled=treeRows.size()<full && !treeRows.empty() &&
+                        treeRows.back()->index<total && selectedVisible;
+        check(topCulled && deepCulled,
+              "M84 tree scroll builds only visible rows with full index preserved",
+              "rows="+std::to_string(treeRows.size())+" full="+std::to_string(full)+
+              " selected="+std::to_string(selectedVisible?1:0));
     }
 
     // M83: image cache must stay bounded; oldest entries evict first, newest
