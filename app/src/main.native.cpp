@@ -1695,7 +1695,7 @@ struct Dialog {
     Rect rect{};
 };
 
-struct Toast { std::string message; int64_t untilMs = 0; Color color{0, 0, 0, 0}; };
+struct Toast { std::string message; int64_t untilMs = 0; int64_t sinceMs = 0; Color color{0, 0, 0, 0}; };
 
 // ---- layout helpers (pure geometry, no state) ------------------------------
 inline Rect rowCell(Rect r, int col, int ncols, int gap = 4) {
@@ -2609,6 +2609,12 @@ struct AppState {
     int dialogListMax = 0;
     float dialogListScrollF = 0.0f;      // smoothed visual scroll; dialogListScroll is target
     int64_t dialogListScrollLastMs = 0;
+    // Timestamp transisi. <=0 = tidak ada transisi (tampilan langsung penuh).
+    int64_t dialogOpenedAtMs = 0;
+    int64_t drawerOpenedAtMs = 0;
+    // FAB yang sedang ditekan (skala tekan); 0 = tidak ada.
+    int fabPressAction = 0;
+    int64_t fabPressAtMs = 0;
     // Kunci LevelDB "player_server_*" yang ditampilkan di dialog Multiplayer NBT.
     std::vector<std::string> playerKeys;
     bool keypadShift = false;
@@ -2843,7 +2849,7 @@ inline int64_t nowMs() {
 }
 
 void pushToast(AppState& a, const std::string& msg, gfx::Color c) {
-    a.toasts.push_back({msg, a.nowMs + 3200, c});
+    a.toasts.push_back({msg, a.nowMs + 3200, a.nowMs, c});
     if (a.toasts.size() > 4) a.toasts.erase(a.toasts.begin());
 }
 
@@ -3346,6 +3352,7 @@ void openDialog(AppState& a, const std::string& title, const std::string& msg,
                 const std::string& pos, int posAct, const std::string& neg, int negAct,
                 const std::string& neu, int neuAct) {
     a.dialog.open = true;
+    a.dialogOpenedAtMs = a.nowMs;      // dialog memudar + skala masuk
     a.dialog.title = title;
     a.dialog.message = msg;
     a.dialog.pos = pos;   a.dialog.neg = neg;   a.dialog.neu = neu;
@@ -5195,6 +5202,50 @@ static int renderedMultilineCaretFromPoint(const std::string& text,int maxWidth,
     return renderedUtf8ToUtf16Offset(text,sourceByte);
 }
 
+// ---- easing / transition helpers -------------------------------------------
+// Durasi transisi (ms). Dipilih agar terasa responsif: cukup panjang untuk
+// terbaca sebagai gerakan, cukup pendek untuk tidak menunggu.
+inline constexpr int64_t kDialogAnimMs = 150;
+inline constexpr int64_t kDrawerAnimMs  = 220;
+inline constexpr int64_t kToastAnimMs   = 140;
+inline constexpr int64_t kFabPressMs    = 110;
+
+inline float clamp01(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
+inline float easeOutCubic(float t) {
+    t = clamp01(t);
+    const float u = 1.f - t;
+    return 1.f - u * u * u;
+}
+// Progress 0..1 sebuah transisi. startedAt <= 0 berarti "tidak ada timestamp"
+// (mis. fixture/test) -> sudah selesai, supaya tampilan tetap penuh.
+inline float animProgress(int64_t nowMs, int64_t startedAt, int64_t durationMs) {
+    if (startedAt <= 0 || durationMs <= 0) return 1.f;
+    const int64_t dt = nowMs - startedAt;
+    if (dt >= durationMs) return 1.f;
+    if (dt <= 0) return 0.f;
+    return easeOutCubic((float)dt / (float)durationMs);
+}
+inline float animLinear(int64_t nowMs, int64_t startedAt, int64_t durationMs) {
+    if (startedAt <= 0 || durationMs <= 0) return 1.f;
+    const int64_t dt = nowMs - startedAt;
+    if (dt >= durationMs) return 1.f;
+    if (dt <= 0) return 0.f;
+    return (float)dt / (float)durationMs;
+}
+inline gfx::Color fadeColor(gfx::Color c, float t) {
+    return gfx::rgba(c.r, c.g, c.b, (uint8_t)std::max(0, std::min(255, (int)(c.a * clamp01(t)))));
+}
+// Kalikan alpha semua warna sebuah subtree UI. Dipakai untuk memudarkan seluruh
+// isi dialog saat transisi masuk, bukan hanya panelnya.
+inline void fadeNodeTree(ui::Node& n, float t) {
+    if (t >= 1.f) return;
+    n.bg = fadeColor(n.bg, t);
+    n.fg = fadeColor(n.fg, t);
+    n.accent = fadeColor(n.accent, t);
+    n.border = fadeColor(n.border, t);
+    for (ui::Node& k : n.kids) fadeNodeTree(k, t);
+}
+
 inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, int depth) {
     if (!n.visible || n.rect.empty()) return;
     // Smooth stylesheet transforms. Keep `n.rect` stable; hit-testing applies
@@ -5508,8 +5559,19 @@ inline void drawNode(gfx::Canvas& c, const gfx::Theme& th, const ui::Node& n, in
             // Bayangan lembut di bawah FAB: memberi kedalaman (elevation)
             // tanpa mengubah bentuk atau ukuran tombol. Offset 3 dp supaya
             // lingkaran gelap benar-benar terlihat di tepi bawah.
-            c.circle(r.x + r.w / 2, r.y + r.h / 2 + 3, r.h / 2, gfx::rgba(0, 0, 0, 78));
-            c.circle(r.x + r.w / 2, r.y + r.h / 2, r.h / 2, n.bg);
+            // Tekan: tombol mengecil ke 94% lalu kembali (easeOutCubic), jadi
+            // sentuhan terasa dijawab, bukan "mati".
+            float press = 1.f;
+            if (g_renderState && n.action && n.action == g_renderState->fabPressAction) {
+                press = 1.f - 0.06f *
+                    (1.f - animLinear(g_renderState->nowMs, g_renderState->fabPressAtMs,
+                                      kFabPressMs));
+            }
+            const int rad = std::max(6, (int)std::lround(r.h / 2 * press));
+            const int cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+            c.circle(cx, cy + 3, rad, gfx::rgba(0, 0, 0, 78));
+            c.circle(cx, cy, rad, n.bg);
+            // glyph dikembalikan ke ukuran penuh supaya label tidak ikut menyusut
             c.pushClip(r);
             c.textCentered(r, n.text, n.fg);
             c.popClip();
@@ -5623,12 +5685,12 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     // A modal layer must also be an input barrier.  Without this node the page
     // underneath remains hit-testable, which allowed a delete confirmation to
     // change its target behind the dialog.
-    auto addModalScrim = [&]() {
-        canvas.fill({0, 0, a.w, a.h}, gfx::rgba(0, 0, 0, 90));
+    auto addModalScrim = [&](gfx::Color tint = gfx::rgba(0, 0, 0, 90)) {
+        canvas.fill({0, 0, a.w, a.h}, tint);
         ui::Node scrim;
         scrim.kind = ui::Kind::Panel;
         scrim.rect = {0, 0, a.w, a.h};
-        scrim.bg = gfx::rgba(0, 0, 0, 90);
+        scrim.bg = tint;
         scrim.action = A_BLOCK;
         scrim.radius = 0;
         mutRef.uiRoot->kids.push_back(scrim);
@@ -5645,7 +5707,11 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
 
     // ---- modal dialog --------------------------------------------------
     if (a.dialog.open) {
-        addModalScrim();
+        // Transisi masuk: dialog memudar dan tumbuh dari 92% ukuran penuh.
+        // Sebelumnya dialog langsung muncul ("kaku"), tanpa gerakan sama sekali.
+        const float dlgT = animProgress(a.nowMs, a.dialogOpenedAtMs, kDialogAnimMs);
+        const gfx::Color scrimTint = fadeColor(gfx::rgba(0, 0, 0, 90), dlgT);
+        addModalScrim(scrimTint);
         const int pad = 14;
         const int titleH = gfx::kGlyphH + 6;
         // Dialog mengikuti lebar layar sampai 2/3-nya (bukan dibatasi 440 px
@@ -5673,17 +5739,21 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         if (dH > avail) dH = std::max(120, avail);
         int dY = sheetY ? std::max(6, (avail - dH) / 2) : std::max(16, (a.h - dH) / 2);
 
-        Rect d{dx, dY, dw, dH};
-        canvas.roundRect({d.x + 2, d.y + 3, d.w, d.h}, 12, gfx::rgba(0, 0, 0, 70));   // shadow
-        canvas.roundRect(d, 12, a.theme.surface);
+        // Skala masuk: inset menyusut dari 24 px (≈92%) ke 0.
+        const int inset = (int)std::lround((1.f - dlgT) * 24.f);
+        Rect d{dx + inset, dY + inset, dw - 2 * inset, dH - 2 * inset};
+        if (d.w < 80 || d.h < 60) d = {dx, dY, dw, std::max(60, dH)};   // jangan pernah nol
+        canvas.roundRect({d.x + 2, d.y + 3, d.w, d.h}, 12,
+                         fadeColor(gfx::rgba(0, 0, 0, 70), dlgT));      // shadow
+        canvas.roundRect(d, 12, fadeColor(a.theme.surface, dlgT));
         canvas.pushClip(d);
 
         int cy = d.y + pad;
         canvas.textEllipsisAt(d.x + pad, cy, contentW, a.dialog.title,
-                              a.theme.onSurface);
+                              fadeColor(a.theme.onSurface, dlgT));
         cy += titleH;
         for (auto& ln : mlines) {
-            canvas.text(d.x + pad, cy, ln, a.theme.onSurfaceMuted);
+            canvas.text(d.x + pad, cy, ln, fadeColor(a.theme.onSurfaceMuted, dlgT));
             cy += gfx::kGlyphH + 3;
         }
 
@@ -5692,6 +5762,7 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
             cy += 4;
             for (auto& b : body) {
                 ui::translateNodeRecursive(b, (d.x + pad) - b.rect.x, cy - b.rect.y);
+                fadeNodeTree(b, dlgT);
                 drawNode(canvas, a.theme, b, 1);
                 mutRef.uiRoot->kids.push_back(b);      // same node -> same hit box
                 cy += b.rect.h + 8;
@@ -5723,6 +5794,7 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
             // translation below is only valid in absolute screen coordinates.
             ui::Node b = source;
             ui::translateNodeRecursive(b, (d.x + pad) - b.rect.x, optY - b.rect.y);
+            fadeNodeTree(b, dlgT);
             b.rect.w = contentW;
             if (b.rect.bottom() >= listTop && b.rect.y <= listBottom) {
                 drawNode(canvas, a.theme, b, 1);
@@ -5771,6 +5843,7 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
                 b.action = act;
                 b.radius = 8;
                 b.enabled = true;
+                fadeNodeTree(b, dlgT);
                 drawNode(canvas, a.theme, b, 1);
                 mutRef.uiRoot->kids.push_back(b);
             };
@@ -5824,6 +5897,7 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
     }
 
     // ---- toasts ----
+    // Masuk: naik 18 px + memudar (easeOutCubic) supaya tidak "pop" mendadak.
     int ty = a.h - 60;
     for (auto it = a.toasts.rbegin(); it != a.toasts.rend(); ++it) {
         if (a.nowMs > it->untilMs) continue;
@@ -5833,11 +5907,13 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
         int th = std::max(34, lines * (gfx::kGlyphH + 3) + 12);
         ty -= th - 34;   // keep the bottom edge of a single-line toast stable
         if (ty < kBarH + 8) break;   // jangan naik ke luar area aplikasi
-        Rect t{14, ty, a.w - 28, th};
-        canvas.roundRect(t, 8, gfx::rgba(0x20, 0x20, 0x20, 220));
+        const float tt = animProgress(a.nowMs, it->sinceMs, kToastAnimMs);
+        const int rise = (int)std::lround((1.f - tt) * 18.f);
+        Rect t{14, ty - rise, a.w - 28, th};
+        canvas.roundRect(t, 8, fadeColor(gfx::rgba(0x20, 0x20, 0x20, 220), tt));
         canvas.pushClip(t);
         canvas.textWrapped({t.x + 10, t.y + 6, t.w - 20, t.h - 12}, it->message,
-                           gfx::rgb(0xff, 0xff, 0xff));
+                           fadeColor(gfx::rgb(0xff, 0xff, 0xff), tt));
         canvas.popClip();
         ty -= th + 6;
     }
@@ -5845,6 +5921,7 @@ inline void renderFrame(AppState& a, gfx::Canvas& canvas) {
 
 // ---------- SHOW MAP (reference d0.e) ---------------------------------------
 ui::Node buildDrawer(AppState& a);
+inline int drawerWidth(const AppState& a);   // defined with the drawer below
 ui::Node buildMap(AppState& a) {
     gfx::Theme th = a.theme;
     std::vector<ui::Node> root;
@@ -5872,7 +5949,15 @@ ui::Node buildMap(AppState& a) {
     legend.bg = gfx::rgba(0, 0, 0, 150); legend.radius = 6;
     legend.action = A_BLOCK;   // legenda tidak meneruskan tap ke peta
     root.push_back(legend);
-    if (a.drawerOpen) root.push_back(buildDrawer(a));
+    if (a.drawerOpen) {
+        // Slide-in dari kiri + scrim memudar. Panel digeser sebagai satu subtree
+        // supaya isi, header, dan hit-box ikut bergerak bersama.
+        const float t = animProgress(a.nowMs, a.drawerOpenedAtMs, kDrawerAnimMs);
+        const int dx = -(int)std::lround((1.f - t) * (float)drawerWidth(a));
+        ui::Node drawer = buildDrawer(a);
+        if (dx != 0) ui::translateNodeRecursive(drawer, dx, 0);
+        root.push_back(std::move(drawer));
+    }
     return ui::panel({0, 0, a.w, a.h}, root);
 }
 
@@ -7290,12 +7375,14 @@ inline void handleAction(AppState& a, int act) {
             }
             a.menuOpen = true;
             if (a.screen == S_MAP) {                    // aside on Show Map
+                if (!a.drawerOpen) a.drawerOpenedAtMs = a.nowMs;   // transisi slide-in
                 a.drawerOpen = true; a.drawerScrollY = 0; a.drawerScrollF = 0;
             }
             break; }
         case A_MENU_CLOSE:
             a.menuOpen = false;
             a.drawerOpen = false;
+            a.drawerOpenedAtMs = 0;
             break;
         // ---------- drawer navigation (reference drawer_menu.xml) ----------
         case A_NAV_MAP:
@@ -9414,6 +9501,17 @@ static void dispatchTouch(AppState& a) {
         if (e.down) {
             a.touchActive = true; a.touchScrolled = false;
             a.mapPinching = false;
+            // FAB press feedback: catat tombol yang sedang ditekan supaya
+            // renderer bisa mengecilkannya (tanpa ini tekan terasa "mati").
+            a.fabPressAction = 0; a.fabPressAtMs = 0;
+            if (a.uiRoot) {
+                const ui::Node* hit = nullptr;
+                if (ui::hitTestInteractive(*a.uiRoot, ex, ey, hit) && hit &&
+                    hit->kind == ui::Kind::Fab && hit->action) {
+                    a.fabPressAction = hit->action;
+                    a.fabPressAtMs = e.ms;
+                }
+            }
             // Start inside the app but outside Android's system gesture edge
             // (x<=24dp is reserved by the OS); 28..80dp is safe.
             a.mapEdgeSwipe = (a.screen == S_MAP && ex >= 28 && ex <= 56);
@@ -9495,6 +9593,7 @@ static void dispatchTouch(AppState& a) {
                 }
                 int totalDx = ex - a.touchStartX;
                 if (a.mapEdgeSwipe && totalDx > 55) {
+                    if (!a.drawerOpen) a.drawerOpenedAtMs = a.nowMs;
                     a.drawerOpen = true; a.drawerTouch = true;
                     a.drawerScrollY = 0; a.drawerScrollF = 0; a.touchScrolled = true;
                 } else if (a.drawerOpen && totalDx < -55) {
@@ -9577,6 +9676,7 @@ static void dispatchTouch(AppState& a) {
         if (!e.up || !a.touchActive) continue;
         a.touchActive = false;
         a.mapPinching = false;
+        a.fabPressAction = 0; a.fabPressAtMs = 0;
         a.touchX = ex; a.touchY = ey;
         if (a.touchScrolled) continue;                     // that was a drag
 
@@ -13830,6 +13930,64 @@ static ui::Node buildKeypadResult(AppState& a) {
               " max=" + std::to_string(mapChromeLevel(chunkPx(1.00f))));
     }
 
+    // M91: transitions exist and are eased, not instant.
+    {
+        // startedAt <= 0 berarti "tidak ada timestamp" -> sudah selesai,
+        // supaya fixture/test tanpa jam tetap menampilkan tampilan penuh.
+        check(animProgress(0, 0, 150) == 1.f && animProgress(50, 0, 150) == 1.f,
+              "M91a no timestamp means fully settled");
+        // Transisi hidup (startedAt > 0): mulai dari 0, easeOutCubic, selesai di 1.
+        const int64_t t0 = 1000;
+        const float q0 = animProgress(t0, t0, 150);
+        const float q25 = animProgress(t0 + 37, t0, 150);
+        const float q50 = animProgress(t0 + 75, t0, 150);
+        const float q90 = animProgress(t0 + 135, t0, 150);
+        const float qEnd = animProgress(t0 + 150, t0, 150);
+        check(q0 == 0.f && qEnd == 1.f,
+              "M91b a transition starts at 0 and finishes at 1",
+              "q0=" + std::to_string(q0) + " qEnd=" + std::to_string(qEnd));
+        // easeOutCubic: separuh waktu sudah lewat separuh jarak (cepat di awal,
+        // melambat di akhir) — inilah yang membuat gerakan tidak terasa kaku.
+        check(q50 > 0.5f && q25 < q50 && q90 > q50 && q90 < 1.f,
+              "M91c progress eases out cubic",
+              "q25=" + std::to_string(q25) + " q50=" + std::to_string(q50) +
+              " q90=" + std::to_string(q90));
+        // Monoton naik sepanjang transisi.
+        float prev = -1.f; bool monotone = true;
+        for (int dt = 0; dt <= 200; dt += 5) {
+            const float v = animProgress(t0 + dt, t0, 200);
+            if (v < prev - 1e-6f) monotone = false;
+            prev = v;
+        }
+        check(monotone, "M91d progress never moves backwards");
+        // Alpha fade helper keeps the colour and only scales alpha.
+        const gfx::Color faded = fadeColor(gfx::rgb(0x12, 0x34, 0x56), 0.5f);
+        check(faded.r == 0x12 && faded.g == 0x34 && faded.b == 0x56 &&
+              faded.a > 100 && faded.a < 140,
+              "M91e fade keeps the hue and scales alpha",
+              "a=" + std::to_string((int)faded.a));
+        // A subtree walk fades parents and children.
+        ui::Node root = ui::button({0, 0, 40, 20}, "x", gfx::rgb(1, 2, 3),
+                                   gfx::rgb(4, 5, 6), 7);
+        root.kids.push_back(ui::button({0, 0, 10, 10}, "y", gfx::rgb(7, 8, 9),
+                                       gfx::rgb(10, 11, 12), 13));
+        fadeNodeTree(root, 0.25f);
+        const bool quarter = root.bg.a == 63 && root.fg.a == 63 &&
+                             root.kids[0].bg.a == 63 && root.kids[0].fg.a == 63;
+        fadeNodeTree(root, 0.0f);
+        const bool zeroed = root.bg.a == 0 && root.kids[0].fg.a == 0;
+        // t = 1 is a no-op: nothing is touched, so a settled frame costs nothing.
+        ui::Node plain = ui::button({0, 0, 40, 20}, "x", gfx::rgb(1, 2, 3),
+                                    gfx::rgb(4, 5, 6), 7);
+        const gfx::Color beforeBg = plain.bg, beforeFg = plain.fg;
+        fadeNodeTree(plain, 1.0f);
+        check(quarter && zeroed && plain.bg.a == beforeBg.a &&
+              plain.fg.a == beforeFg.a,
+              "M91f fadeNodeTree scales the subtree and t=1 is free",
+              "quarter=" + std::to_string(quarter?1:0) +
+              " zeroed=" + std::to_string(zeroed?1:0));
+    }
+
     // M87: deep hierarchy keeps its indentation.  The old layout clamped the
     // depth at 5, so a 12-level tree rendered as one flat column.
     {
@@ -14288,6 +14446,9 @@ static void render(AppState& a, const std::string& path) {
     std::vector<uint32_t> buf((size_t)pw * ph);
     gfx::Canvas c;
     c.bind(buf.data(), pw, ph, pw);
+    // Buka transisi (dialog memudar, drawer slide) sampai selesai supaya
+    // screenshot deterministik dan tidak merekam animasi di frame pertama.
+    a.nowMs += 1000;
     renderFrame(a, c);
     bool ok = writePng(path, buf, pw, ph);
     std::printf("%-30s %dx%d (design %dx%d @%dx)  %s\n", path.c_str(), pw, ph, a.w, a.h, sc,
