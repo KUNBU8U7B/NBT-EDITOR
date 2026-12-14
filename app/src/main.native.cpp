@@ -23,6 +23,7 @@
 #include <optional>
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <atomic>
 #include <filesystem>
@@ -1161,13 +1162,43 @@ struct Image {
     bool ok() const { return w > 0 && h > 0 && rgba.size() == (size_t)w * h * 4; }
 };
 
+// Bounded LRU image cache.  The path set is finite on this app, but a user
+// with hundreds of world icons must not grow the cache without a cap.  Loads
+// happen outside the lock; only the map + FIFO eviction are serialised.
+struct ImageCache {
+    static constexpr size_t kMaxEntries = 192;
+    std::mutex m;
+    std::unordered_map<std::string, std::shared_ptr<Image>> map;
+    std::deque<std::string> order;
+
+    std::shared_ptr<Image> find(const std::string& key) {
+        std::lock_guard<std::mutex> lk(m);
+        auto it = map.find(key);
+        return it != map.end() ? it->second : nullptr;
+    }
+    std::shared_ptr<Image> store(const std::string& key, std::shared_ptr<Image> img) {
+        std::lock_guard<std::mutex> lk(m);
+        auto it = map.find(key);
+        if (it != map.end()) return it->second;
+        while (!order.empty() && (map.size() >= kMaxEntries || map.count(key))) {
+            std::string victim = order.front();
+            order.pop_front();
+            auto vit = map.find(victim);
+            if (vit != map.end()) map.erase(vit);
+        }
+        map.emplace(key, img);
+        order.push_back(key);
+        return img;
+    }
+};
+
 // Decoded world icons are tiny and reused every frame, so one cache entry per
 // path is enough.  A failed load is cached too (empty Image) to avoid hitting
 // the file system on every repaint.
 inline std::shared_ptr<Image> loadImage(const std::string& path) {
-    static std::unordered_map<std::string, std::shared_ptr<Image>> cache;
-    auto it = cache.find(path);
-    if (it != cache.end()) return it->second;
+    static ImageCache cache;
+    auto cached = cache.find(path);
+    if (cached) return cached;
     auto img = std::make_shared<Image>();
     FILE* f = std::fopen(path.c_str(), "rb");
     if (f && std::fseek(f, 0, SEEK_END) == 0) {
@@ -1187,8 +1218,7 @@ inline std::shared_ptr<Image> loadImage(const std::string& path) {
         }
         std::fclose(f);
     }
-    cache.emplace(path, img);
-    return img;
+    return cache.store(path, img);
 }
 
 inline std::shared_ptr<Image> imageFromBytes(const std::vector<uint8_t>& raw) {
@@ -1208,12 +1238,11 @@ inline std::shared_ptr<Image> imageFromBytes(const std::vector<uint8_t>& raw) {
 // PNG icons bundled in the XAPK assets (entityIcons, ui).  Decoded once and
 // cached by asset path; no per-frame decoding.
 inline std::shared_ptr<Image> loadAssetImage(const std::string& rel) {
-    static std::unordered_map<std::string, std::shared_ptr<Image>> cache;
-    auto it = cache.find(rel);
-    if (it != cache.end()) return it->second;
+    static ImageCache cache;
+    auto cached = cache.find(rel);
+    if (cached) return cached;
     auto img = imageFromBytes(app::readAssetBytes(rel));
-    cache.emplace(rel, img);
-    return img;
+    return cache.store(rel, img);
 }
 
 } // namespace gfx
@@ -6718,6 +6747,12 @@ static void enterWorldEditor(AppState& a, const WorldInfo& w) {
 // while `tempCopy` lets us clean that copy up after extraction.
 static void startWorldImport(AppState& a, const std::string& src,
                              const std::string& displayName, bool tempCopy) {
+    // A second SAF/legacy import while a previous job is still running could
+    // overwrite the same destination folder; block it instead.
+    if (a.progressOpen || a.pendingShareMcWorld) {
+        pushToast(a, "Wait for the current operation to finish", a.theme.error);
+        return;
+    }
     std::string lower = toLowerCopy(displayName.empty() ? baseName(src) : displayName);
     bool okExt = false;
     for (const char* ext : {".mcworld", ".mctemplate", ".mcaddon", ".mcpack", ".zip"}) {
@@ -7245,6 +7280,10 @@ inline void handleAction(AppState& a, int act) {
             setScreen(a, S_WORLDS);
             break;
         case A_WORLD_IMPORT:
+            if (a.progressOpen || a.pendingShareMcWorld) {
+                pushToast(a, "Wait for the current operation to finish", a.theme.error);
+                break;
+            }
             // Reference MineTuner: ACTION_GET_CONTENT via the OS file manager.
             a.importing = true;
             pushToast(a, "Choose a .mcworld / .mctemplate file", a.theme.onSurfaceMuted);
@@ -7618,11 +7657,16 @@ inline void handleAction(AppState& a, int act) {
             rebuildTreeListing(a);
             break;
         case A_TREE_SAVE: {
+            // New/routed-less documents must never fall back to a silent
+            // Download path. Route through transactional Save-As instead.
+            if (a.ed.path.empty() && !a.ed.pickedFile && !a.ed.dbBacked) {
+                handleAction(a, A_TREE_SAVE_AS);
+                break;
+            }
             std::string p = a.ed.path.empty() ? "/sdcard/Download/untitled.dat" : a.ed.path;
             if (saveDocument(a, p, err)) {
                 a.ed.path = p;
                 pushToast(a, "Saved " + baseName(p), a.theme.success);
-                a.ed.path = p;
                 } else {
                 pushToast(a, "Save failed: " + err, a.theme.error);
             }
@@ -13363,6 +13407,52 @@ static ui::Node buildKeypadResult(AppState& a) {
         check(found, "M79 rendered Save output contains committed rendered value", e);
     }
 
+    // M81: new-document Save must route transactional Save-As, not silently
+    // write `/sdcard/Download/untitled.dat`.
+    {
+        AppState s=makeState(360,780); s.screen=S_TREE; s.ed=EditorState{};
+        s.ed.doc=newRootCompound(); s.ed.open=true; s.ed.dirty=true; s.ed.path="";
+        s.ed.pathIdx={s.ed.doc.root};
+        handleAction(s,A_TREE_SAVE);
+        check(s.screen==S_BROWSER && s.browseForSave && s.ed.path.empty() &&
+              s.ed.open && s.ed.dirty,
+              "M81 new-document Save routes to transactional Save-As",
+              "screen="+std::to_string(s.screen)+" browse="+std::to_string(s.browseForSave?1:0)+
+              " path="+s.ed.path);
+    }
+
+    // M82: a busy import is rejected, never stacking a second extract/zip job.
+    {
+        AppState s=makeState(360,780); s.screen=S_WORLDS;
+        s.progressOpen=true; s.progressTitle="Importing world";
+        s.toasts.clear();
+        handleAction(s,A_WORLD_IMPORT);
+        check(!s.importing && !s.toasts.empty() &&
+              s.toasts.back().message=="Wait for the current operation to finish",
+              "M82 import while busy is rejected");
+    }
+
+    // M83: image cache must stay bounded; oldest entries evict first, newest
+    // remain readable (memory stability for many world icons).
+    {
+        gfx::ImageCache cache;
+        auto img=std::make_shared<gfx::Image>();
+        img->w=1; img->h=1; img->rgba.assign(4,0xff);
+        cache.store("first",img);
+        bool firstCached=cache.find("first")==img;
+        for(int i=0;i<300;++i) cache.store("icon"+std::to_string(i),img);
+        bool bounded=cache.map.size()<=gfx::ImageCache::kMaxEntries &&
+                     cache.order.size()<=gfx::ImageCache::kMaxEntries;
+        bool firstEvicted=cache.find("first")==nullptr;
+        bool lastKept=cache.find("icon299")==img;
+        check(firstCached && bounded && firstEvicted && lastKept,
+              "M83 image cache bounded with LRU eviction",
+              "size="+std::to_string(cache.map.size())+
+              " first="+std::to_string(firstCached?1:0)+
+              " evicted="+std::to_string(firstEvicted?1:0)+
+              " last="+std::to_string(lastKept?1:0));
+    }
+
     // M69c: CSS-lite naming aliases + @keyframes + keyframe selectors.
     {
         style::StyleSheet s2;
@@ -13504,8 +13594,8 @@ static AppState baseState(int w, int h) {
     a.recent = {"/sdcard/Download/uji_semua_tipe.nbt", "/sdcard/Download/ujicoba_level.dat"};
     a.worlds = {
         {"C/worlds/MyWorld", "My World", "MyWorld", 12345678, true, false, false, ""},
-        {"C/worlds/Superflat Test", "Superflat Test", "Superflat Test", 9876543, false, false, false},
-        {"C/worlds/Encrypted", "Encrypted", "Encrypted", 4242, false, true, false},
+        {"C/worlds/Superflat Test", "Superflat Test", "Superflat Test", 9876543, false, false, false, ""},
+        {"C/worlds/Encrypted", "Encrypted", "Encrypted", 4242, false, true, false, ""},
     };
     a.browseDir = "/storage/emulated/0/Download";
     a.browseEntries = {"/storage/emulated/0/Download/uji_semua_tipe.nbt",
