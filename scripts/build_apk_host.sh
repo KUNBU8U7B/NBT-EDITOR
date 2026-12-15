@@ -96,12 +96,44 @@ cp out/dex/classes.dex out/stage/classes.dex
 ( cd out/stage && zip -q -r -0 -X ../base.apk lib/arm64-v8a/ && zip -q -X ../base.apk classes.dex )
 
 echo "== tanda tangan =="
+# Build rilis: set NBT_KEYSTORE + NBT_KEY_ALIAS + NBT_STORE_PASS + NBT_KEY_PASS
+# untuk APK rilis. Tanpa itu build memakai kunci debug (bukan untuk distribusi):
+# Play Store menolaknya dan pengguna tidak bisa upgrade dari build rilis.
+KEYSTORE="${NBT_KEYSTORE:-$HERE/out/debug.keystore}"
+KEY_ALIAS="${NBT_KEY_ALIAS:-androiddebugkey}"
+KS_PASS="${NBT_STORE_PASS:-android}"
+KEY_PASS="${NBT_KEY_PASS:-android}"
+if [ "${NBT_KEYSTORE:-}" = "" ]; then
+  echo "  !!! PERINGATAN: APK ini ditandatangani KUNCI DEBUG." >&2
+  echo "  !!! Tidak untuk distribusi/Play Store. Set NBT_KEYSTORE, NBT_KEY_ALIAS," >&2
+  echo "  !!! NBT_STORE_PASS, NBT_KEY_PASS untuk build rilis." >&2
+else
+  [ -f "$KEYSTORE" ] || { echo "NBT_KEYSTORE tidak ditemukan: $KEYSTORE" >&2; exit 1; }
+  [ -n "$KEY_ALIAS" ] || { echo "NBT_KEY_ALIAS kosong" >&2; exit 1; }
+  echo "  tanda tangan rilis: keystore=$KEYSTORE alias=$KEY_ALIAS"
+fi
 "$APKSIGNER" sign \
   --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
-  --ks "$HERE/out/debug.keystore" --ks-key-alias androiddebugkey \
-  --ks-pass pass:android --key-pass pass:android \
+  --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" \
+  --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS" \
   --out out/NBTEditor.apk out/base.apk
 "$APKSIGNER" verify --verbose out/NBTEditor.apk >/dev/null
+# Jaring pengaman: kalau build mengklaim rilis (NBT_KEYSTORE diset) tapi APK
+# masih bertanda tangan debug, gagalkan build — lebih baik gagal sekarang
+# daripada mengeluarkan APK yang tidak bisa di-upgrade pengguna.
+CERT_DN="$("$APKSIGNER" verify --print-certs out/NBTEditor.apk 2>/dev/null \
+            | grep 'certificate DN' | head -1)"
+case "$CERT_DN" in
+  *"CN=Android Debug"*)
+    if [ "${NBT_KEYSTORE:-}" != "" ]; then
+      echo "GAGAL: NBT_KEYSTORE diset tetapi APK masih bertanda tangan debug." >&2
+      echo "       $CERT_DN" >&2
+      exit 1
+    fi
+    echo "  tanda tangan: DEBUG ($CERT_DN)"
+    ;;
+  *) echo "  tanda tangan: RILIS ($CERT_DN)" ;;
+esac
 
 BADGING="$("$AAPT2" dump badging out/NBTEditor.apk)"
 printf '%s\n' "$BADGING" | grep -F "package: name='com.nbteditor' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'" >/dev/null

@@ -9875,6 +9875,10 @@ AndroidX (appcompat, material3, cardview, recyclerview, drawerlayout, constraint
 
 ### 1. Build C++ → APK
 - Script baru: `scripts/build_apk_host.sh` — g++ + ASan/UBSan untuk tes host; NDK 30 clang++ (`--target=aarch64-linux-android26`, `-mno-outline-atomics`, `-nostdlib`) untuk `libnbt.so`; aapt2 build-tools 36 + android.jar platform 37; apksigner v1/v2/v3.
+- **Tanda tangan build**: tanpa variabel env, skrip memakai `out/debug.keystore` (kunci debug) dan mencetak peringatan bahwa APK itu **tidak untuk distribusi**. Untuk build rilis set:
+  `NBT_KEYSTORE=<path.jks> NBT_KEY_ALIAS=<alias> NBT_STORE_PASS=<pass> NBT_KEY_PASS=<pass> bash scripts/build_apk_host.sh`
+  Setelah signing, skrip membaca sertifikat APK: kalau `NBT_KEYSTORE` diset tetapi APK masih `CN=Android Debug`, build **gagal** (supaya tidak terlanjur mengeluarkan APK yang tidak bisa di-upgrade pengguna). Baris lognya: `tanda tangan: RILIS (...)` atau `tanda tangan: DEBUG (...)`.
+- Catatan rilis: APK rilis juga perlu keystore yang **sama** untuk setiap rilis berikutnya — kalau kuncinya berganti, pengguna harus uninstall dulu. `out/` di-ignore git, jadi keystore tidak pernah masuk repo.
 - Perbaikan source: `app/src/main.native.cpp:3413` — dua pernyataan `if` dipisah (g++ `-Werror=misleading-indentation`).
 - `VERSION`: 1.0.4 (code 5) → **1.0.5 (code 6)**.
 - Hasil: **70 tes host lulus, 0 gagal**; guard simbol atomic lolos; `aapt2 dump badging out/NBTEditor.apk` → `package: name='com.nbteditor' versionCode='6' versionName='1.0.5'`, minSdk 26, targetSdk 37; sha256 libnbt.so `d0f749c17504cede873aa407e5da66698050258c2bd7753f03b8f18cbc9f`.
