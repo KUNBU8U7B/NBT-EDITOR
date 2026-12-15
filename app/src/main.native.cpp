@@ -14440,7 +14440,7 @@ static bool writePng(const std::string& path, const std::vector<uint32_t>& px, i
     return true;
 }
 
-static void render(AppState& a, const std::string& path) {
+static void render(AppState& a, const std::string& path, bool settle = true) {
     int sc = a.scale > 0 ? a.scale : 1;
     int pw = a.w * sc, ph = a.h * sc;          // device pixels
     std::vector<uint32_t> buf((size_t)pw * ph);
@@ -14448,7 +14448,9 @@ static void render(AppState& a, const std::string& path) {
     c.bind(buf.data(), pw, ph, pw);
     // Buka transisi (dialog memudar, drawer slide) sampai selesai supaya
     // screenshot deterministik dan tidak merekam animasi di frame pertama.
-    a.nowMs += 1000;
+    // settle=false mempertahankan timestamp pilihan pemanggil, dipakai fixture
+    // transisi yang memang ingin melihat gerakannya di tengah jalan.
+    if (settle) a.nowMs += 1000;
     renderFrame(a, c);
     bool ok = writePng(path, buf, pw, ph);
     std::printf("%-30s %dx%d (design %dx%d @%dx)  %s\n", path.c_str(), pw, ph, a.w, a.h, sc,
@@ -14598,6 +14600,28 @@ static void run(const std::string& dir, int w, int h, int scale) {
         a.ed.hasClip = true;
         handleAction(a, A_MENU_OPEN);
         render(a, dir + "/14_tree_paste_menu.png");
+    }
+    {
+        // Transisi masuk dialog: render pada timestamp tetap supaya gerakannya
+        // bisa diperiksa piksel per piksel (bukan hanya diklaim).
+        const int64_t opened = 100000;             // dialog dibuka di t=opened
+        const int steps[] = {0, 40, 80, 150};
+        for (int si = 0; si < 4; ++si) {
+            AppState a = baseState(w, h); a.scale = scale; a.screen = S_TREE;
+            a.nowMs = opened;
+            a.ed.doc = newRootCompound();
+            uint32_t kid = (uint32_t)a.ed.doc.arena.size();
+            { nbt::Node n; n.type = nbt::Type::Int; n.name = "LevelName";
+              n.i = 7; a.ed.doc.arena.push_back(std::move(n)); }
+            a.ed.doc.arena[a.ed.doc.root].kids.push_back(kid);
+            a.ed.pathIdx = {a.ed.doc.root};
+            a.ed.selected = 0;
+            handleAction(a, A_TREE_LONG);           // buka "Tag options"
+            a.nowMs = opened + steps[si];          // tidak menyelesaikan transisi
+            char name[64];
+            std::snprintf(name, sizeof name, "/17_dialog_t%03d.png", steps[si]);
+            render(a, dir + name, /*settle=*/false);
+        }
     }
 }
 
